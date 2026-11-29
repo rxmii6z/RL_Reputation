@@ -77,6 +77,7 @@ struct VoteEntry {
     player_id: String,
     name: String,
     relation: Relation,
+    team: i64,
     toxic: bool,
     score: i64,
     known_toxic: i64,
@@ -87,6 +88,8 @@ struct VoteSession {
     entries: Vec<VoteEntry>,
     cursor: usize,
     deadline: Instant,
+    /// Durée totale, pour la barre de temps.
+    total_secs: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -334,6 +337,7 @@ impl App {
                         player_id: e.player_id,
                         name: e.name,
                         relation: e.relation,
+                        team: e.team,
                         toxic: false,
                         score: e.score,
                         known_toxic: e.known_toxic,
@@ -360,6 +364,7 @@ impl App {
             entries,
             cursor: 0,
             deadline: Instant::now() + Duration::from_secs(self.settings.vote_timeout_secs.max(5) as u64),
+            total_secs: self.settings.vote_timeout_secs.max(5) as f32,
         });
         if self.settings.vote_display == VoteDisplay::InApp {
             // Pas de focus forcé (ça sortirait le jeu du plein écran) : on fait juste clignoter.
@@ -378,6 +383,7 @@ impl App {
                 player_id: String::new(),
                 name: n.to_string(),
                 relation: *rel,
+                team: if *rel == Relation::With { 0 } else { 1 },
                 score: *score,
                 toxic: false,
                 known_toxic: *k,
@@ -437,7 +443,7 @@ impl App {
         let tr = t(self.settings.lang);
         // Taille en points : egui applique déjà le zoom de l'interface.
         let n = vote.entries.len() as f32;
-        let size = [520.0, (168.0 + 52.0 * n).min(760.0)];
+        let size = [540.0, (230.0 + 48.0 * n).min(760.0)];
         let (modifier, kind) = (self.settings.modifier, self.pad_kind);
         let mut action = None;
         let mut new_pos = None;
@@ -1678,9 +1684,12 @@ fn vote_keys(ctx: &egui::Context, v: &mut VoteSession) -> Option<VoteAction> {
 fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier, kind: PadKind) -> (Option<VoteAction>, bool) {
     let mut action = None;
     let mut dragged = false;
+    let left = v.deadline.saturating_duration_since(Instant::now());
+
+    // Titre (sert aussi de poignée pour déplacer l'overlay) + temps restant.
     ui.horizontal(|ui| {
         let title = ui.add(
-            egui::Label::new(RichText::new(format!("{}  {}", ph::SKULL, tr.vote_title)).strong().size(21.0).color(RED))
+            egui::Label::new(RichText::new(format!("{}  {}", ph::SKULL, tr.vote_title.to_uppercase())).size(20.0).color(Color32::WHITE))
                 .sense(egui::Sense::click_and_drag()),
         );
         if title.drag_started() {
@@ -1688,88 +1697,135 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
             dragged = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let left = v.deadline.saturating_duration_since(Instant::now()).as_secs();
-            ui.label(RichText::new(format!("{} {left}s", ph::TIMER)).color(DIM));
+            ui.label(RichText::new(format!("{}s", left.as_secs())).size(14.0).color(DIM));
         });
     });
-    ui.add_space(8.0);
-    for (i, e) in v.entries.iter_mut().enumerate() {
+    ui.add_space(4.0);
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
+    let frac = (left.as_secs_f32() / v.total_secs.max(1.0)).clamp(0.0, 1.0);
+    ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_rgb(40, 42, 54));
+    ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())), CornerRadius::ZERO, RED);
+    ui.add_space(12.0);
+
+    let mut section: Option<Relation> = None;
+    for i in 0..v.entries.len() {
         let selected = i == v.cursor;
-        let frame = egui::Frame::new()
-            .fill(if selected { CARD_HI } else { CARD })
-            .stroke(if selected { egui::Stroke::new(1.5_f32, Color32::from_rgb(120, 124, 160)) } else { egui::Stroke::NONE })
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(10, 6));
-        let resp = frame
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (icon, col, tip) = relation_icon(e.relation, tr);
-                    ui.label(RichText::new(icon).size(19.0).color(col)).on_hover_text(tip);
-                    ui.label(RichText::new(&e.name).strong().size(18.0).color(TEXT));
-                    if e.known_toxic > 0 {
-                        ui.label(RichText::new(format!("{} {}", ph::SKULL, e.known_toxic)).color(RED))
-                            .on_hover_text(fmt(tr.tip_already_fmt, &[("n", &e.known_toxic)]));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (txt, fg, bg) = if e.toxic {
-                            (format!("{} {}", ph::SKULL, tr.vote_toxic), Color32::WHITE, Color32::from_rgb(170, 40, 45))
-                        } else {
-                            (format!("{} {}", ph::CHECK, tr.vote_fine), GREEN, Color32::from_rgb(40, 52, 46))
-                        };
-                        let b = egui::Button::new(RichText::new(txt).strong().size(16.0).color(fg)).fill(bg).min_size(egui::vec2(120.0, 30.0));
-                        let clicked = ui.add(b).clicked();
-                        ui.add_space(6.0);
-                        score_label(ui, e.score, tr);
-                        if clicked {
-                            e.toxic = !e.toxic;
-                            v.cursor = i;
-                        }
-                    });
-                });
-            })
-            .response;
-        if resp.clicked() {
+        let e = &mut v.entries[i];
+        if section != Some(e.relation) {
+            section = Some(e.relation);
+            let label = match e.relation {
+                Relation::Against => tr.vote_opponents,
+                Relation::With => tr.vote_mates,
+                Relation::Unknown => tr.vote_players,
+            };
+            if i > 0 {
+                ui.add_space(6.0);
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(label).size(12.5).color(DIM));
+            });
+            ui.add_space(2.0);
+        }
+
+        let (row, row_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
+        let base = if e.team == 0 { Color32::from_rgb(30, 105, 235) } else { Color32::from_rgb(235, 115, 25) };
+        let p = ui.painter();
+        skew_bar(p, row, scale_color(base, if selected { 0.8 } else { 0.42 }), scale_color(base, 0.1), 8.0);
+        if selected {
+            let pts = vec![
+                egui::pos2(row.left() + 8.0, row.top()),
+                egui::pos2(row.right(), row.top()),
+                egui::pos2(row.right() - 8.0, row.bottom()),
+                egui::pos2(row.left(), row.bottom()),
+            ];
+            p.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.5_f32, Color32::from_white_alpha(220))));
+        }
+        let cy = row.center().y;
+        let name_rect = p.text(egui::pos2(row.left() + 20.0, cy), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(18.0), Color32::WHITE);
+        if e.known_toxic > 0 {
+            let r = p.text(
+                egui::pos2(name_rect.right() + 12.0, cy),
+                egui::Align2::LEFT_CENTER,
+                format!("{} {}", ph::SKULL, e.known_toxic),
+                egui::FontId::proportional(15.0),
+                Color32::from_rgb(255, 110, 110),
+            );
+            ui.interact(r, ui.id().with(("known", i)), egui::Sense::hover())
+                .on_hover_text(fmt(tr.tip_already_fmt, &[("n", &e.known_toxic)]));
+        }
+
+        // Interrupteur Toxique / OK à droite, points de la partie juste avant.
+        let pill = egui::Rect::from_min_size(egui::pos2(row.right() - 20.0 - 112.0, cy - 14.0), egui::vec2(112.0, 28.0));
+        let p = ui.painter();
+        if e.toxic {
+            p.rect_filled(pill, CornerRadius::same(14), Color32::from_rgb(205, 35, 45));
+            p_text(p, pill.center(), format!("{} {}", ph::SKULL, tr.vote_toxic.to_uppercase()), 14.5, Color32::WHITE);
+        } else {
+            p.rect_stroke(pill, CornerRadius::same(14), egui::Stroke::new(1.0_f32, Color32::from_white_alpha(70)), egui::StrokeKind::Inside);
+            p_text(p, pill.center(), tr.vote_fine.to_uppercase(), 14.5, Color32::from_rgb(205, 208, 220));
+        }
+        let score = p.text(
+            egui::pos2(pill.left() - 16.0, cy),
+            egui::Align2::RIGHT_CENTER,
+            format!("{} {}", ph::STAR, e.score),
+            egui::FontId::proportional(15.0),
+            Color32::from_rgb(205, 208, 220),
+        );
+        ui.interact(score, ui.id().with(("score", i)), egui::Sense::hover()).on_hover_text(tr.tip_score);
+        let pill_resp = ui.interact(pill, ui.id().with(("pill", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if pill_resp.clicked() {
+            e.toxic = !e.toxic;
+            v.cursor = i;
+        } else if row_resp.clicked() {
             v.cursor = i;
         }
         ui.add_space(4.0);
     }
-    ui.add_space(6.0);
-    // Aide manette, en icônes.
+
+    // Aide manette, discrète.
+    ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
+        let hint = |ui: &mut egui::Ui, s: &str| {
+            ui.label(RichText::new(s).size(13.5).color(DIM));
+        };
         if modifier != Modifier::None {
             for (i, b) in modifier.buttons().iter().enumerate() {
                 if i > 0 {
-                    ui.label(RichText::new("+").color(DIM));
+                    hint(ui, "+");
                 }
                 w::pad_glyph(ui, *b, kind);
             }
-            ui.label(RichText::new("+").color(DIM));
+            hint(ui, "+");
             ui.add_space(6.0);
         }
         w::dpad_glyph(ui);
-        ui.label(RichText::new(tr.h_select).color(DIM));
+        hint(ui, tr.h_select);
         ui.add_space(8.0);
         w::pad_glyph(ui, Btn::A, kind);
-        ui.label(RichText::new(tr.h_toggle).color(DIM));
+        hint(ui, tr.h_toggle);
         ui.add_space(8.0);
         w::pad_glyph(ui, Btn::X, kind);
-        ui.label(RichText::new(tr.h_confirm).color(DIM));
+        hint(ui, tr.h_confirm);
         ui.add_space(8.0);
         w::pad_glyph(ui, Btn::B, kind);
-        ui.label(RichText::new(tr.h_nobody).color(DIM));
+        hint(ui, tr.h_nobody);
     });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
-        let big = |s: String| egui::Button::new(RichText::new(s).size(16.0)).min_size(egui::vec2(110.0, 32.0));
-        if ui.add(big(format!("{} {}", ph::CHECK, tr.vote_confirm)).fill(Color32::from_rgb(40, 90, 60))).clicked() {
+        let main = egui::Button::new(RichText::new(format!("{}  {}", ph::CHECK, tr.vote_confirm.to_uppercase())).size(15.5).color(Color32::WHITE))
+            .fill(Color32::from_rgb(35, 120, 70))
+            .min_size(egui::vec2(140.0, 34.0));
+        if ui.add(main).clicked() {
             action = Some(VoteAction::Confirm);
         }
-        if ui.add(big(format!("{} {}", ph::SMILEY, tr.vote_nobody))).clicked() {
+        ui.add_space(6.0);
+        let flat = |s: &str| egui::Button::new(RichText::new(s.to_uppercase()).size(14.5).color(Color32::from_rgb(190, 194, 210))).frame(false).min_size(egui::vec2(0.0, 34.0));
+        if ui.add(flat(tr.vote_nobody)).clicked() {
             action = Some(VoteAction::Nobody);
         }
-        if ui.add(big(format!("{} {}", ph::CLOCK, tr.vote_later))).clicked() {
+        ui.add_space(6.0);
+        if ui.add(flat(tr.vote_later)).clicked() {
             action = Some(VoteAction::Later);
         }
     });
@@ -1853,7 +1909,7 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
     let base = team_base_color(m, team);
     let name_col = mix_white(base, 0.35);
     let width = ui.available_width();
-    // Colonnes visibles selon la place, comme un tableau qui se resserre.
+    // Stats du jeu : secondaires, elles disparaissent en premier si la place manque.
     let all: [(&str, fn(&ApiPlayer) -> i64); 5] = [
         (tr.col_score, |p| p.score),
         (tr.col_goals, |p| p.goals),
@@ -1861,32 +1917,42 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
         (tr.col_saves, |p| p.saves),
         (tr.col_shots, |p| p.shots),
     ];
-    let shown: Vec<usize> = if width >= 680.0 {
+    let shown: Vec<usize> = if width >= 940.0 {
         vec![0, 1, 2, 3, 4]
-    } else if width >= 500.0 {
+    } else if width >= 760.0 {
         vec![0, 1, 3]
-    } else {
+    } else if width >= 600.0 {
         vec![0]
+    } else {
+        vec![]
     };
-    let col_w = if width >= 860.0 { 92.0 } else { 70.0 };
-    let pad = 14.0;
-    let cols_x0 = |r: egui::Rect| r.right() - pad - col_w * shown.len() as f32;
-    let col_center = |r: egui::Rect, j: usize| cols_x0(r) + col_w * (j as f32 + 0.5);
-    let light = Color32::from_rgb(205, 210, 225);
+    let col_w = if width >= 1100.0 { 80.0 } else { 64.0 };
+    let rep_w = if width >= 600.0 { 112.0 } else { 92.0 };
+    let pad = 12.0;
+    // De droite à gauche : stats du jeu, puis le bloc réputation (CROISÉ | TOXIQUE).
+    let stats_x0 = |r: egui::Rect| r.right() - pad - col_w * shown.len() as f32;
+    let col_center = |r: egui::Rect, j: usize| stats_x0(r) + col_w * (j as f32 + 0.5);
+    let rep_x0 = |r: egui::Rect| stats_x0(r) - 10.0 - rep_w * 2.0;
+    let met_c = |r: egui::Rect| rep_x0(r) + rep_w * 0.5;
+    let tox_c = |r: egui::Rect| rep_x0(r) + rep_w * 1.5;
+    let dim_head = Color32::from_rgb(170, 175, 192);
 
     // En-tête.
     let (head, _) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::hover());
     let p = ui.painter();
     let won = m.ended && m.winner == Some(team);
-    let score_pos = egui::pos2(head.left() + 6.0, head.center().y + 4.0);
-    let score_rect = p.text(score_pos, egui::Align2::LEFT_CENTER, team_score.to_string(), egui::FontId::proportional(40.0), name_col);
+    let score_rect = p.text(egui::pos2(head.left() + 6.0, head.center().y + 4.0), egui::Align2::LEFT_CENTER, team_score.to_string(), egui::FontId::proportional(40.0), name_col);
     let name_x = score_rect.right() + 14.0;
     p.text(egui::pos2(name_x, head.center().y + 6.0), egui::Align2::LEFT_CENTER, team_display_name(m, team, tr), egui::FontId::proportional(28.0), name_col);
     if won {
         p.text(egui::pos2(name_x, head.top() + 6.0), egui::Align2::LEFT_TOP, tr.winner, egui::FontId::proportional(14.0), Color32::from_rgb(255, 196, 70));
     }
+    let hy = head.bottom() - 6.0;
+    let strong_head = egui::FontId::proportional(15.0);
+    p.text(egui::pos2(met_c(head), hy), egui::Align2::CENTER_BOTTOM, format!("{} {}", ph::USERS, tr.col_met), strong_head.clone(), Color32::WHITE);
+    p.text(egui::pos2(tox_c(head), hy), egui::Align2::CENTER_BOTTOM, format!("{} {}", ph::SKULL, tr.col_toxic), strong_head, Color32::from_rgb(255, 120, 120));
     for (j, &c) in shown.iter().enumerate() {
-        p.text(egui::pos2(col_center(head, j), head.bottom() - 6.0), egui::Align2::CENTER_BOTTOM, all[c].0, egui::FontId::proportional(13.0), light);
+        p.text(egui::pos2(col_center(head, j), hy), egui::Align2::CENTER_BOTTOM, all[c].0, egui::FontId::proportional(12.0), dim_head);
     }
     ui.add_space(2.0);
 
@@ -1896,73 +1962,106 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
 
     for lp in players {
         let pl = &lp.p;
-        let (row, _) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::hover());
+        let (row, _) = ui.allocate_exact_size(egui::vec2(width, 54.0), egui::Sense::hover());
+        let stats = lp.stats.as_ref().filter(|s| s.matches > 0 && !lp.is_me);
+        let toxic = stats.map(|s| s.toxic).unwrap_or(0);
         let p = ui.painter();
+        let quad = |r: egui::Rect, skew: f32| {
+            vec![
+                egui::pos2(r.left() + skew, r.top()),
+                egui::pos2(r.right(), r.top()),
+                egui::pos2(r.right() - skew, r.bottom()),
+                egui::pos2(r.left(), r.bottom()),
+            ]
+        };
         skew_bar(p, row, scale_color(base, 0.9), scale_color(base, 0.32), 10.0);
-        if lp.is_me {
-            let pts = vec![
-                egui::pos2(row.left() + 10.0, row.top()),
-                egui::pos2(row.right(), row.top()),
-                egui::pos2(row.right() - 10.0, row.bottom()),
-                egui::pos2(row.left(), row.bottom()),
-            ];
-            p.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.5_f32, Color32::from_white_alpha(200))));
-        }
-        for (j, &c) in shown.iter().enumerate() {
-            let v = all[c].1(pl);
-            let size = if c == 0 { 21.0 } else { 19.0 };
-            p.text(egui::pos2(col_center(row, j), row.center().y), egui::Align2::CENTER_CENTER, v.to_string(), egui::FontId::proportional(size), Color32::WHITE);
-        }
-        if mvp.as_deref() == Some(pl.primary_id.as_str()) {
-            p.text(egui::pos2(cols_x0(row) - 6.0, row.center().y), egui::Align2::RIGHT_CENTER, ph::STAR, egui::FontId::proportional(22.0), Color32::from_rgb(255, 205, 60));
+        // Bloc réputation : bande sombre qui le détache du reste.
+        let rep = egui::Rect::from_min_max(egui::pos2(rep_x0(row), row.top()), egui::pos2(rep_x0(row) + rep_w * 2.0, row.bottom()));
+        p.add(egui::Shape::convex_polygon(quad(rep, 8.0), Color32::from_black_alpha(110), egui::Stroke::NONE));
+        if toxic > 0 {
+            // Joueur déjà signalé : liseré rouge bien visible.
+            let stripe = egui::Rect::from_min_size(row.min, egui::vec2(16.0, row.height()));
+            p.add(egui::Shape::convex_polygon(quad(stripe, 10.0), Color32::from_rgb(225, 40, 50), egui::Stroke::NONE));
+            p.add(egui::Shape::closed_line(quad(row, 10.0), egui::Stroke::new(2.0_f32, Color32::from_rgb(235, 60, 65))));
+        } else if lp.is_me {
+            p.add(egui::Shape::closed_line(quad(row, 10.0), egui::Stroke::new(1.5_f32, Color32::from_white_alpha(200))));
         }
 
-        // Nom + infos RL_Reputation (à la place du titre sous le pseudo dans le jeu).
-        // Case fixe pour la plateforme (comme l'avatar dans le jeu) : les pseudos restent alignés.
-        let slot = egui::Rect::from_min_size(egui::pos2(row.left() + 12.0, row.top()), egui::vec2(84.0, row.height()));
+        // CROISÉ : nombre de rencontres, détail contre / avec en dessous.
+        let cy = row.center().y;
+        match stats {
+            Some(s) => {
+                p.text(egui::pos2(met_c(row), cy - 7.0), egui::Align2::CENTER_CENTER, format!("{}×", s.matches), egui::FontId::proportional(23.0), Color32::WHITE);
+                p.text(
+                    egui::pos2(met_c(row), cy + 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{} {}   {} {}", ph::SWORD, s.against, ph::HANDSHAKE, s.with),
+                    egui::FontId::proportional(12.0),
+                    Color32::from_rgb(215, 218, 230),
+                );
+            }
+            None if lp.is_me => {
+                p.text(egui::pos2(met_c(row), cy), egui::Align2::CENTER_CENTER, tr.you.to_uppercase(), egui::FontId::proportional(15.0), Color32::from_rgb(215, 218, 230));
+            }
+            None => {
+                let pill = egui::Rect::from_center_size(egui::pos2(met_c(row), cy), egui::vec2(rep_w - 14.0, 26.0));
+                p.rect_filled(pill, CornerRadius::same(13), Color32::from_rgb(255, 196, 70));
+                p.text(pill.center(), egui::Align2::CENTER_CENTER, tr.new_player.to_uppercase(), egui::FontId::proportional(14.0), Color32::from_rgb(40, 30, 10));
+            }
+        }
+        // TOXIQUE : pastille rouge si déjà signalé.
+        if toxic > 0 {
+            let pill = egui::Rect::from_center_size(egui::pos2(tox_c(row), cy), egui::vec2(rep_w - 18.0, 32.0));
+            p.rect_filled(pill, CornerRadius::same(16), Color32::from_rgb(215, 35, 45));
+            p.text(pill.center(), egui::Align2::CENTER_CENTER, format!("{} {}", ph::SKULL, toxic), egui::FontId::proportional(21.0), Color32::WHITE);
+        } else if stats.is_some() {
+            p.text(egui::pos2(tox_c(row), cy), egui::Align2::CENTER_CENTER, format!("{} 0", ph::CHECK), egui::FontId::proportional(18.0), Color32::from_rgb(150, 230, 170));
+        } else {
+            p.text(egui::pos2(tox_c(row), cy), egui::Align2::CENTER_CENTER, "—", egui::FontId::proportional(18.0), Color32::from_white_alpha(120));
+        }
+        if let Some(s) = stats {
+            let tip = if toxic > 0 {
+                fmt(tr.tip_toxic_of_fmt, &[("n", &toxic), ("m", &s.matches)])
+            } else {
+                fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)])
+            };
+            ui.interact(rep, ui.id().with(("rep", &pl.primary_id)), egui::Sense::hover()).on_hover_text(tip);
+        }
+
+        // Stats du jeu, plus discrètes.
+        for (j, &c) in shown.iter().enumerate() {
+            let v = all[c].1(pl);
+            p_text(ui.painter(), egui::pos2(col_center(row, j), cy), v.to_string(), if c == 0 { 18.0 } else { 16.0 }, Color32::from_rgb(228, 230, 240));
+        }
+        if mvp.as_deref() == Some(pl.primary_id.as_str()) {
+            ui.painter().text(egui::pos2(rep_x0(row) - 8.0, cy), egui::Align2::RIGHT_CENTER, ph::STAR, egui::FontId::proportional(22.0), Color32::from_rgb(255, 205, 60));
+        }
+
+        // Plateforme (case fixe, comme l'avatar du jeu) + pseudo.
+        let slot = egui::Rect::from_min_size(egui::pos2(row.left() + 18.0, row.top()), egui::vec2(80.0, row.height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)), |ui| {
             w::platform_badge(ui, rl_paths::platform_of(&pl.primary_id));
         });
-        let area = egui::Rect::from_min_max(egui::pos2(slot.right() + 8.0, row.top()), egui::pos2(cols_x0(row) - 34.0, row.bottom()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add(egui::Label::new(RichText::new(&pl.name).strong().size(18.0).color(Color32::WHITE)).truncate());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let sub = |t: String| RichText::new(t).size(12.5).color(Color32::from_rgb(235, 235, 245));
-                    if lp.is_me {
-                        ui.label(sub(tr.you.to_uppercase()));
-                        return;
-                    }
-                    match &lp.stats {
-                        Some(s) if s.matches > 0 => {
-                            if s.toxic > 0 {
-                                w::badge(ui, &format!("{} {}", ph::SKULL, s.toxic), Color32::from_rgb(150, 20, 30), Color32::WHITE)
-                                    .on_hover_text(fmt(tr.tip_toxic_fmt, &[("n", &s.toxic)]));
-                            }
-                            ui.label(sub(format!("{} {}  {} {}", ph::SWORD, s.against, ph::HANDSHAKE, s.with)))
-                                .on_hover_text(fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)]));
-                            if s.name != pl.name {
-                                ui.label(sub(format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, s.name)).italics())
-                                    .on_hover_text(tr.tip_old_name);
-                            }
-                        }
-                        _ => {
-                            ui.label(sub(format!("{} {}", ph::STAR, tr.new_player.to_uppercase())));
-                        }
-                    }
-                });
-            });
+        // Pseudo centré verticalement (avec l'ancien pseudo dessous s'il a changé).
+        let old_name = stats.filter(|s| s.name != pl.name);
+        let lines_h = if old_name.is_some() { 40.0 } else { 23.0 };
+        let area = egui::Rect::from_min_max(egui::pos2(slot.right() + 8.0, cy - lines_h / 2.0), egui::pos2(rep_x0(row) - 32.0, cy + lines_h / 2.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(RichText::new(&pl.name).strong().size(18.0).color(Color32::WHITE)).truncate());
+            if let Some(s) = old_name {
+                ui.add(egui::Label::new(RichText::new(format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, s.name)).size(12.5).italics().color(Color32::from_rgb(230, 230, 240))).truncate())
+                    .on_hover_text(tr.tip_old_name);
+            }
         });
+        // Le bloc du pseudo peut être moins haut que la ligne : on repart bien sous la ligne.
+        ui.advance_cursor_after_rect(row);
         ui.add_space(4.0);
     }
 }
 
-/// Points de la partie (comme sur le tableau des scores du jeu).
-fn score_label(ui: &mut egui::Ui, score: i64, tr: &T) {
-    ui.label(RichText::new(format!("{} {score}", ph::STAR)).strong().size(17.0).color(Color32::from_rgb(230, 190, 90)))
-        .on_hover_text(tr.tip_score);
+fn p_text(p: &egui::Painter, pos: egui::Pos2, text: String, size: f32, color: Color32) {
+    p.text(pos, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), color);
 }
 
 fn result_icon(ui: &mut egui::Ui, tr: &T, won: Option<bool>, abandoned: bool) {
@@ -2060,7 +2159,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.allocate_ui(egui::vec2(ui.available_width().min(680.0), 0.0), |ui| {
-                            w::card().fill(w::PANEL).stroke(egui::Stroke::new(1.5_f32, RED.gamma_multiply(0.6))).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                            w::card().fill(Color32::from_rgb(16, 17, 23)).stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(18))).inner_margin(egui::Margin::same(20)).show(ui, |ui| {
                                 if let Some(v) = self.vote.as_mut() {
                                     let (a, _) = vote_card(ui, v, tr, modifier, kind);
                                     action = action.or(a);
