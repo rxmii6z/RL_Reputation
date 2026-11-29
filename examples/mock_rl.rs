@@ -105,7 +105,8 @@ fn main() -> std::io::Result<()> {
                 .map(|(i, (id, name, team))| {
                     let mut p = json!({
                         "Name": name, "PrimaryId": id, "Shortcut": i + 1, "TeamNum": team,
-                        "Score": tick * 10 + i * 7, "Goals": 0, "Shots": 1, "Assists": 0, "Saves": 0,
+                        "Score": tick * 10 + i * 7 + (i % 3) * 40, "Goals": (tick / 12) * (i % 2), "Shots": 1 + tick / 8 + i % 3,
+                        "Assists": (tick / 20) * ((i + 1) % 2), "Saves": (tick / 9 + i) % 4,
                         "Touches": tick, "CarTouches": 0, "Demos": 0
                     });
                     if *team == 0 {

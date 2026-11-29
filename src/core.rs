@@ -4,7 +4,7 @@
 
 use crate::db::{Db, NewMatch, NewMatchPlayer, PlayerStats, Relation};
 use crate::rl_paths;
-use crate::stats_api::{ApiMsg, ApiPlayer, UpdateState};
+use crate::stats_api::{ApiMsg, ApiPlayer, ApiTeam, UpdateState};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -24,6 +24,11 @@ pub struct LiveView {
     pub arena: String,
     pub ended: bool,
     pub players: Vec<LivePlayer>,
+    pub teams: Vec<ApiTeam>,
+    pub time_seconds: Option<i64>,
+    pub overtime: bool,
+    /// Équipe gagnante, connue à la fin du match.
+    pub winner: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -79,6 +84,10 @@ struct LiveMatch {
     history_replay: bool,
     finalized: bool,
     ended: bool,
+    teams: Vec<ApiTeam>,
+    time_seconds: Option<i64>,
+    overtime: bool,
+    winner: Option<i64>,
 }
 
 impl LiveMatch {
@@ -91,6 +100,10 @@ impl LiveMatch {
             history_replay: false,
             finalized: false,
             ended: false,
+            teams: vec![],
+            time_seconds: None,
+            overtime: false,
+            winner: None,
         }
     }
 }
@@ -155,7 +168,11 @@ impl Core {
                         return;
                     }
                 }
-                self.finalize(Some(winner).filter(|w| *w >= 0), false);
+                let winner = Some(winner).filter(|w| *w >= 0);
+                if let Some(m) = &mut self.live {
+                    m.winner = winner;
+                }
+                self.finalize(winner, false);
             }
             ApiMsg::MatchDestroyed => {
                 self.finalize(None, true);
@@ -185,6 +202,13 @@ impl Core {
             if !u.replay {
                 m.saw_live_play = true;
             }
+            if !u.teams.is_empty() {
+                m.teams = u.teams.clone();
+            }
+            if u.time_seconds.is_some() {
+                m.time_seconds = u.time_seconds;
+            }
+            m.overtime = u.overtime;
             for p in u.players {
                 if !rl_paths::is_real_player(&p.primary_id) {
                     continue;
@@ -312,7 +336,15 @@ impl Core {
                 })
                 .collect();
             players.sort_by_key(|lp| (lp.p.team, std::cmp::Reverse(lp.p.score)));
-            LiveView { arena: m.arena.clone(), ended: m.ended, players }
+            LiveView {
+                arena: m.arena.clone(),
+                ended: m.ended,
+                players,
+                teams: m.teams.clone(),
+                time_seconds: m.time_seconds,
+                overtime: m.overtime,
+                winner: m.winner,
+            }
         });
         self.shared.lock().unwrap().live = view;
     }

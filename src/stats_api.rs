@@ -30,12 +30,35 @@ pub struct ApiPlayer {
     pub has_private_fields: bool,
 }
 
+/// Équipe telle qu'affichée par le jeu (nom de club éventuel, couleur, buts).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ApiTeam {
+    pub num: i64,
+    pub name: String,
+    pub score: i64,
+    /// `ColorPrimary` (hex « RRGGBB »), si le jeu l'envoie.
+    pub color: Option<[u8; 3]>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UpdateState {
     pub guid: Option<String>,
     pub arena: String,
     pub replay: bool,
     pub players: Vec<ApiPlayer>,
+    pub teams: Vec<ApiTeam>,
+    /// Temps restant (ou écoulé en prolongation), en secondes.
+    pub time_seconds: Option<i64>,
+    pub overtime: bool,
+}
+
+fn hex_color(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() < 6 {
+        return None;
+    }
+    let c = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
+    Some([c(0)?, c(2)?, c(4)?])
 }
 
 #[derive(Debug)]
@@ -89,11 +112,28 @@ fn parse_update(data: &Value) -> UpdateState {
                 .collect()
         })
         .unwrap_or_default();
+    let teams = game
+        .get("Teams")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|t| ApiTeam {
+                    num: int(t, "TeamNum"),
+                    name: t.get("Name").and_then(Value::as_str).unwrap_or("").to_string(),
+                    score: int(t, "Score"),
+                    color: t.get("ColorPrimary").and_then(Value::as_str).and_then(hex_color),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     UpdateState {
         guid: guid_of(data),
         arena: game.get("Arena").and_then(Value::as_str).unwrap_or("").to_string(),
         replay: game.get("bReplay").and_then(Value::as_bool).unwrap_or(false),
         players,
+        teams,
+        time_seconds: game.get("TimeSeconds").map(|_| int(&game, "TimeSeconds")),
+        overtime: game.get("bOvertime").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -226,7 +266,7 @@ mod tests {
 
     #[test]
     fn parses_concatenated_and_string_data() {
-        let s = br#"{"Event":"UpdateState","Data":{"MatchGuid":"G1","Players":[{"Name":"A","PrimaryId":"Epic|abc|0","TeamNum":1,"Boost":33}],"Game":{"Arena":"Stadium_P","bReplay":false}}}{"Event":"MatchEnded","Data":"{\"MatchGuid\":\"G1\",\"WinnerTeamNum\":1}"}{"Event":"Upd"#;
+        let s = br#"{"Event":"UpdateState","Data":{"MatchGuid":"G1","Players":[{"Name":"A","PrimaryId":"Epic|abc|0","TeamNum":1,"Boost":33}],"Game":{"Arena":"Stadium_P","bReplay":false,"TimeSeconds":125,"Teams":[{"Name":"Blue","TeamNum":0,"Score":2,"ColorPrimary":"1873FF"}]}}}{"Event":"MatchEnded","Data":"{\"MatchGuid\":\"G1\",\"WinnerTeamNum\":1}"}{"Event":"Upd"#;
         let mut msgs = vec![];
         let used = drain_messages(s, |v| msgs.push(parse_message(&v)));
         assert_eq!(msgs.len(), 2);
@@ -236,6 +276,9 @@ mod tests {
                 assert_eq!(u.guid.as_deref(), Some("G1"));
                 assert_eq!(u.players[0].primary_id, "Epic|abc|0");
                 assert!(u.players[0].has_private_fields);
+                assert_eq!(u.time_seconds, Some(125));
+                assert_eq!(u.teams[0].score, 2);
+                assert_eq!(u.teams[0].color, Some([0x18, 0x73, 0xFF]));
             }
             other => panic!("{other:?}"),
         }

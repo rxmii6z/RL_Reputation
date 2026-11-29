@@ -26,11 +26,13 @@ RL_Reputation is a small Windows app that runs next to Rocket League. It keeps a
 - 👥 **Permanent player ID**: players are tracked by their platform ID (Epic, Steam, PlayStation, Xbox, Switch). Changing their name doesn't hide them, and you can see their old names.
 - ⚔️ Number of matches **against** and 🤝 **with** each player, plus 🏆 your win-loss record against them.
 - ☠️ **End-of-match vote** with your controller: who was toxic?
-- 📡 **Live** tab: during a match, see who has already been reported as toxic.
+- 📡 **Live** tab: a scoreboard like the game's (score, goals, assists, saves, shots), with who has already been reported as toxic.
 - 🎮 **Xbox, PS5 and PS4** controllers (USB or Bluetooth).
 - 🫥 Runs **in the background** (hidden tray icons) and can **start with Windows**.
 - 🌍 English and French, adjustable text size.
 - 🔒 Everything stays **on your PC**. Nothing is sent anywhere.
+
+<img src="docs/live.png" width="720" alt="Live scoreboard">
 
 ### Install
 
@@ -120,11 +122,13 @@ RL_Reputation est une petite app Windows qui tourne à côté de Rocket League. 
 - 👥 **ID permanent** : chaque joueur est suivi par son ID de plateforme (Epic, Steam, PlayStation, Xbox, Switch). Changer de pseudo ne le cache pas, et tu vois ses anciens pseudos.
 - ⚔️ Nombre de matchs **contre** et 🤝 **avec** chaque joueur, et 🏆 ton bilan victoires-défaites contre lui.
 - ☠️ **Vote de fin de match** à la manette : qui a été toxique ?
-- 📡 Onglet **Direct** : pendant le match, tu vois qui a déjà été signalé toxique.
+- 📡 Onglet **Direct** : un tableau des scores comme dans le jeu (score, buts, passes, arrêts, tirs), avec qui a déjà été signalé toxique.
 - 🎮 Manettes **Xbox, PS5 et PS4** (USB ou Bluetooth).
 - 🫥 Tourne **en arrière-plan** (icônes cachées) et peut **se lancer avec Windows**.
 - 🌍 Français et anglais, taille du texte réglable.
 - 🔒 Tout reste **sur ton PC**. Rien n'est envoyé nulle part.
+
+<img src="docs/live.png" width="720" alt="Tableau des scores en direct">
 
 ### Installation
 

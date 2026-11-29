@@ -1,10 +1,10 @@
-use crate::core::{self as rec, LiveView, SharedRef};
+use crate::core::{self as rec, LivePlayer, LiveView, SharedRef};
 use crate::db::{self, Db, MatchRow, NameRow, PlayerMatchRow, PlayerStats, Relation};
 use crate::gamepad::{self, Btn, Modifier, PadKind, PadMsg};
 use crate::i18n::{fmt, t, Lang, T};
 use crate::rl_paths::{self, Detected, StatsIni};
 use crate::settings::{self, Settings, TimeoutAction, VoteDisplay, APP_NAME};
-use crate::stats_api;
+use crate::stats_api::{self, ApiPlayer};
 use crate::system;
 use crate::widgets::{self as w, BLUE, CARD, CARD_HI, DIM, GREEN, ORANGE, RED, TEXT};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
@@ -550,6 +550,17 @@ impl App {
                 ui.label(RichText::new(format!("{}  {}", ph::WARNING, tr.me_unknown)).color(ORANGE));
             }
         });
+        // Carte du match en cours, sur la même ligne.
+        if let Some(m) = &self.live {
+            let r = ui.min_rect();
+            ui.painter().text(
+                egui::pos2(r.right(), r.top() + 10.0),
+                egui::Align2::RIGHT_CENTER,
+                format!("{}  {}", ph::MAP_PIN, arena_name(&m.arena)),
+                egui::FontId::proportional(16.0),
+                DIM,
+            );
+        }
         ui.add_space(8.0);
 
         let Some(m) = &self.live else {
@@ -569,64 +580,23 @@ impl App {
             return;
         };
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}  {}", ph::MAP_PIN, arena_name(&m.arena))).strong().size(19.0));
-            if m.ended {
-                ui.label(RichText::new(format!("{} {}", ph::CHECK_CIRCLE, tr.live_over)).color(GREEN));
-            }
-        });
-        ui.add_space(8.0);
-        if ui.available_width() > 820.0 {
-            ui.columns(2, |cols| {
-                self.team_card(&mut cols[0], m, 0);
-                self.team_card(&mut cols[1], m, 1);
-            });
-        } else {
-            self.team_card(ui, m, 0);
-            ui.add_space(8.0);
-            self.team_card(ui, m, 1);
-        }
-    }
-
-    fn team_card(&self, ui: &mut egui::Ui, m: &LiveView, team: i64) {
-        let tr = self.tr();
-        let color = w::team_color(team);
-        w::card().stroke(egui::Stroke::new(1.5_f32, color.gamma_multiply(0.5))).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(if team == 0 { tr.team_blue } else { tr.team_orange }).strong().size(18.0).color(color));
-            ui.add_space(4.0);
-            for lp in m.players.iter().filter(|lp| lp.p.team == team) {
-                let p = &lp.p;
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&p.name).strong().size(17.0).color(TEXT));
-                    if lp.is_me {
-                        w::badge(ui, tr.you, Color32::from_rgb(60, 62, 78), TEXT);
-                    } else {
-                        match &lp.stats {
-                            Some(s) if s.matches > 0 => {
-                                if s.toxic > 0 {
-                                    ui.label(RichText::new(format!("{} {}", ph::SKULL, s.toxic)).strong().size(17.0).color(RED))
-                                        .on_hover_text(fmt(tr.tip_toxic_fmt, &[("n", &s.toxic)]));
-                                }
-                                ui.label(RichText::new(format!("{} {}  {} {}", ph::SWORD, s.against, ph::HANDSHAKE, s.with)).color(DIM))
-                                    .on_hover_text(fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)]));
-                                if s.name != p.name {
-                                    ui.label(RichText::new(format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, s.name)).italics().color(DIM))
-                                        .on_hover_text(tr.tip_old_name);
-                                }
-                            }
-                            _ => {
-                                w::badge(ui, &format!("{} {}", ph::STAR, tr.new_player), Color32::from_rgb(70, 55, 20), ORANGE);
-                            }
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        w::platform_badge(ui, rl_paths::platform_of(&p.primary_id));
-                        ui.add_space(4.0);
-                        score_label(ui, p.score, tr);
-                    });
-                });
+        let score_of = |team: i64| {
+            m.teams
+                .iter()
+                .find(|t| t.num == team)
+                .map(|t| t.score)
+                .unwrap_or_else(|| m.players.iter().filter(|lp| lp.p.team == team).map(|lp| lp.p.goals).sum())
+        };
+        ui.vertical_centered(|ui| scoreboard_hud(ui, m, tr, score_of(0), score_of(1)));
+        ui.add_space(12.0);
+        // Comme dans le jeu : en fin de match, l'équipe gagnante passe en haut.
+        let order = if m.ended && m.winner == Some(1) { [1, 0] } else { [0, 1] };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (i, team) in order.into_iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(16.0);
+                }
+                team_board(ui, m, team, score_of(team), tr);
             }
         });
     }
@@ -1804,6 +1774,189 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
         }
     });
     (action, dragged)
+}
+
+// ----------------------------------------------------------------------
+// Onglet Direct : tableau des scores façon Rocket League
+// ----------------------------------------------------------------------
+
+fn scale_color(c: Color32, f: f32) -> Color32 {
+    let s = |v: u8| (v as f32 * f).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(s(c.r()), s(c.g()), s(c.b()))
+}
+
+fn mix_white(c: Color32, t: f32) -> Color32 {
+    let m = |v: u8| (v as f32 + (255.0 - v as f32) * t) as u8;
+    Color32::from_rgb(m(c.r()), m(c.g()), m(c.b()))
+}
+
+/// Couleur de l'équipe : celle envoyée par le jeu (clubs), sinon bleu / orange.
+fn team_base_color(m: &LiveView, team: i64) -> Color32 {
+    match m.teams.iter().find(|t| t.num == team).and_then(|t| t.color) {
+        Some([r, g, b]) => Color32::from_rgb(r, g, b),
+        None if team == 0 => Color32::from_rgb(30, 105, 235),
+        None => Color32::from_rgb(235, 115, 25),
+    }
+}
+
+fn team_display_name(m: &LiveView, team: i64, tr: &T) -> String {
+    let name = m.teams.iter().find(|t| t.num == team).map(|t| t.name.trim()).unwrap_or("");
+    let default = if team == 0 { tr.team_blue } else { tr.team_orange };
+    if name.is_empty() || name.eq_ignore_ascii_case("blue") || name.eq_ignore_ascii_case("orange") {
+        default.to_uppercase()
+    } else {
+        name.to_uppercase()
+    }
+}
+
+/// Barre en biais avec dégradé horizontal, comme les lignes du tableau du jeu.
+fn skew_bar(painter: &egui::Painter, rect: egui::Rect, left: Color32, right: Color32, skew: f32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(egui::pos2(rect.left() + skew, rect.top()), left);
+    mesh.colored_vertex(egui::pos2(rect.right(), rect.top()), right);
+    mesh.colored_vertex(egui::pos2(rect.right() - skew, rect.bottom()), right);
+    mesh.colored_vertex(egui::pos2(rect.left(), rect.bottom()), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Bandeau du haut : score bleu | chrono | score orange.
+fn scoreboard_hud(ui: &mut egui::Ui, m: &LiveView, tr: &T, s0: i64, s1: i64) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(320.0, 50.0), egui::Sense::hover());
+    let p = ui.painter();
+    let side = 92.0;
+    let left = egui::Rect::from_min_size(rect.min, egui::vec2(side, rect.height()));
+    let right = egui::Rect::from_min_size(egui::pos2(rect.right() - side, rect.top()), egui::vec2(side, rect.height()));
+    let mid = egui::Rect::from_min_max(egui::pos2(left.right(), rect.top() + 4.0), egui::pos2(right.left(), rect.bottom() - 4.0));
+    let (c0, c1) = (team_base_color(m, 0), team_base_color(m, 1));
+    skew_bar(p, left, scale_color(c0, 0.7), c0, 0.0);
+    skew_bar(p, right, c1, scale_color(c1, 0.7), 0.0);
+    p.rect_filled(mid, CornerRadius::ZERO, Color32::from_rgb(18, 19, 26));
+    let big = egui::FontId::proportional(32.0);
+    p.text(left.center(), egui::Align2::CENTER_CENTER, s0.to_string(), big.clone(), Color32::WHITE);
+    p.text(right.center(), egui::Align2::CENTER_CENTER, s1.to_string(), big, Color32::WHITE);
+    let clock = if m.ended {
+        tr.live_over.to_uppercase()
+    } else {
+        match m.time_seconds {
+            Some(t) => format!("{}{}:{:02}", if m.overtime { "+" } else { "" }, t.max(0) / 60, t.max(0) % 60),
+            None => "--:--".into(),
+        }
+    };
+    let clock_col = if m.overtime && !m.ended { Color32::from_rgb(255, 200, 80) } else { Color32::WHITE };
+    p.text(mid.center(), egui::Align2::CENTER_CENTER, clock, egui::FontId::proportional(24.0), clock_col);
+}
+
+/// Une équipe : en-tête (buts + nom + colonnes) puis une barre par joueur.
+fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &T) {
+    let base = team_base_color(m, team);
+    let name_col = mix_white(base, 0.35);
+    let width = ui.available_width();
+    // Colonnes visibles selon la place, comme un tableau qui se resserre.
+    let all: [(&str, fn(&ApiPlayer) -> i64); 5] = [
+        (tr.col_score, |p| p.score),
+        (tr.col_goals, |p| p.goals),
+        (tr.col_assists, |p| p.assists),
+        (tr.col_saves, |p| p.saves),
+        (tr.col_shots, |p| p.shots),
+    ];
+    let shown: Vec<usize> = if width >= 680.0 {
+        vec![0, 1, 2, 3, 4]
+    } else if width >= 500.0 {
+        vec![0, 1, 3]
+    } else {
+        vec![0]
+    };
+    let col_w = if width >= 860.0 { 92.0 } else { 70.0 };
+    let pad = 14.0;
+    let cols_x0 = |r: egui::Rect| r.right() - pad - col_w * shown.len() as f32;
+    let col_center = |r: egui::Rect, j: usize| cols_x0(r) + col_w * (j as f32 + 0.5);
+    let light = Color32::from_rgb(205, 210, 225);
+
+    // En-tête.
+    let (head, _) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::hover());
+    let p = ui.painter();
+    let won = m.ended && m.winner == Some(team);
+    let score_pos = egui::pos2(head.left() + 6.0, head.center().y + 4.0);
+    let score_rect = p.text(score_pos, egui::Align2::LEFT_CENTER, team_score.to_string(), egui::FontId::proportional(40.0), name_col);
+    let name_x = score_rect.right() + 14.0;
+    p.text(egui::pos2(name_x, head.center().y + 6.0), egui::Align2::LEFT_CENTER, team_display_name(m, team, tr), egui::FontId::proportional(28.0), name_col);
+    if won {
+        p.text(egui::pos2(name_x, head.top() + 6.0), egui::Align2::LEFT_TOP, tr.winner, egui::FontId::proportional(14.0), Color32::from_rgb(255, 196, 70));
+    }
+    for (j, &c) in shown.iter().enumerate() {
+        p.text(egui::pos2(col_center(head, j), head.bottom() - 6.0), egui::Align2::CENTER_BOTTOM, all[c].0, egui::FontId::proportional(13.0), light);
+    }
+    ui.add_space(2.0);
+
+    // MVP : meilleur score de l'équipe gagnante.
+    let players: Vec<&LivePlayer> = m.players.iter().filter(|lp| lp.p.team == team).collect();
+    let mvp = if won { players.iter().max_by_key(|lp| lp.p.score).map(|lp| lp.p.primary_id.clone()) } else { None };
+
+    for lp in players {
+        let pl = &lp.p;
+        let (row, _) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::hover());
+        let p = ui.painter();
+        skew_bar(p, row, scale_color(base, 0.9), scale_color(base, 0.32), 10.0);
+        if lp.is_me {
+            let pts = vec![
+                egui::pos2(row.left() + 10.0, row.top()),
+                egui::pos2(row.right(), row.top()),
+                egui::pos2(row.right() - 10.0, row.bottom()),
+                egui::pos2(row.left(), row.bottom()),
+            ];
+            p.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.5_f32, Color32::from_white_alpha(200))));
+        }
+        for (j, &c) in shown.iter().enumerate() {
+            let v = all[c].1(pl);
+            let size = if c == 0 { 21.0 } else { 19.0 };
+            p.text(egui::pos2(col_center(row, j), row.center().y), egui::Align2::CENTER_CENTER, v.to_string(), egui::FontId::proportional(size), Color32::WHITE);
+        }
+        if mvp.as_deref() == Some(pl.primary_id.as_str()) {
+            p.text(egui::pos2(cols_x0(row) - 6.0, row.center().y), egui::Align2::RIGHT_CENTER, ph::STAR, egui::FontId::proportional(22.0), Color32::from_rgb(255, 205, 60));
+        }
+
+        // Nom + infos RL_Reputation (à la place du titre sous le pseudo dans le jeu).
+        // Case fixe pour la plateforme (comme l'avatar dans le jeu) : les pseudos restent alignés.
+        let slot = egui::Rect::from_min_size(egui::pos2(row.left() + 12.0, row.top()), egui::vec2(84.0, row.height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)), |ui| {
+            w::platform_badge(ui, rl_paths::platform_of(&pl.primary_id));
+        });
+        let area = egui::Rect::from_min_max(egui::pos2(slot.right() + 8.0, row.top()), egui::pos2(cols_x0(row) - 34.0, row.bottom()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(egui::Label::new(RichText::new(&pl.name).strong().size(18.0).color(Color32::WHITE)).truncate());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let sub = |t: String| RichText::new(t).size(12.5).color(Color32::from_rgb(235, 235, 245));
+                    if lp.is_me {
+                        ui.label(sub(tr.you.to_uppercase()));
+                        return;
+                    }
+                    match &lp.stats {
+                        Some(s) if s.matches > 0 => {
+                            if s.toxic > 0 {
+                                w::badge(ui, &format!("{} {}", ph::SKULL, s.toxic), Color32::from_rgb(150, 20, 30), Color32::WHITE)
+                                    .on_hover_text(fmt(tr.tip_toxic_fmt, &[("n", &s.toxic)]));
+                            }
+                            ui.label(sub(format!("{} {}  {} {}", ph::SWORD, s.against, ph::HANDSHAKE, s.with)))
+                                .on_hover_text(fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)]));
+                            if s.name != pl.name {
+                                ui.label(sub(format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, s.name)).italics())
+                                    .on_hover_text(tr.tip_old_name);
+                            }
+                        }
+                        _ => {
+                            ui.label(sub(format!("{} {}", ph::STAR, tr.new_player.to_uppercase())));
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(4.0);
+    }
 }
 
 /// Points de la partie (comme sur le tableau des scores du jeu).
