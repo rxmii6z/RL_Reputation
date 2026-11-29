@@ -1,6 +1,6 @@
 [package]
 name = "rl_reputation"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["remi_bsod"]
 description = "RL_Reputation : historique des joueurs croisés sur Rocket League et suivi de la toxicité"
