@@ -78,6 +78,7 @@ struct VoteEntry {
     name: String,
     relation: Relation,
     toxic: bool,
+    score: i64,
     known_toxic: i64,
 }
 
@@ -334,6 +335,7 @@ impl App {
                         name: e.name,
                         relation: e.relation,
                         toxic: false,
+                        score: e.score,
                         known_toxic: e.known_toxic,
                     })
                     .collect();
@@ -369,13 +371,14 @@ impl App {
     }
 
     fn test_vote(&mut self, ctx: &egui::Context) {
-        let names = [("Rival_1", 1, Relation::Against, 2), ("Rival_2", 1, Relation::Against, 0), ("Mate", 0, Relation::With, 0)];
+        let names = [("Rival_1", 412, Relation::Against, 2), ("Rival_2", 268, Relation::Against, 0), ("Mate", 345, Relation::With, 0)];
         let entries = names
             .iter()
-            .map(|(n, _team, rel, k)| VoteEntry {
+            .map(|(n, score, rel, k)| VoteEntry {
                 player_id: String::new(),
                 name: n.to_string(),
                 relation: *rel,
+                score: *score,
                 toxic: false,
                 known_toxic: *k,
             })
@@ -620,6 +623,8 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         w::platform_badge(ui, rl_paths::platform_of(&p.primary_id));
+                        ui.add_space(4.0);
+                        score_label(ui, p.score, tr);
                     });
                 });
             }
@@ -1743,7 +1748,10 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
                             (format!("{} {}", ph::CHECK, tr.vote_fine), GREEN, Color32::from_rgb(40, 52, 46))
                         };
                         let b = egui::Button::new(RichText::new(txt).strong().size(16.0).color(fg)).fill(bg).min_size(egui::vec2(120.0, 30.0));
-                        if ui.add(b).clicked() {
+                        let clicked = ui.add(b).clicked();
+                        ui.add_space(6.0);
+                        score_label(ui, e.score, tr);
+                        if clicked {
                             e.toxic = !e.toxic;
                             v.cursor = i;
                         }
@@ -1796,6 +1804,12 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
         }
     });
     (action, dragged)
+}
+
+/// Points de la partie (comme sur le tableau des scores du jeu).
+fn score_label(ui: &mut egui::Ui, score: i64, tr: &T) {
+    ui.label(RichText::new(format!("{} {score}", ph::STAR)).strong().size(17.0).color(Color32::from_rgb(230, 190, 90)))
+        .on_hover_text(tr.tip_score);
 }
 
 fn result_icon(ui: &mut egui::Ui, tr: &T, won: Option<bool>, abandoned: bool) {

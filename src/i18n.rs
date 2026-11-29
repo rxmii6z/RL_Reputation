@@ -64,6 +64,7 @@ pub struct T {
     pub tip_met_fmt: &'static str,
     pub tip_toxic_fmt: &'static str,
     pub tip_old_name: &'static str,
+    pub tip_score: &'static str,
     pub me_unknown: &'static str,
 
     pub search_hint: &'static str,
@@ -219,6 +220,7 @@ pub static FR: T = T {
     tip_met_fmt: "Croisé {n}× : {a} contre, {w} avec",
     tip_toxic_fmt: "Signalé toxique {n}×",
     tip_old_name: "Pseudo précédent",
+    tip_score: "Points de la partie, comme sur le tableau des scores",
     me_unknown: "Ton ID est inconnu : va dans Réglages",
 
     search_hint: "Rechercher…",
@@ -374,6 +376,7 @@ pub static EN: T = T {
     tip_met_fmt: "Met {n}×: {a} against, {w} with",
     tip_toxic_fmt: "Reported toxic {n}×",
     tip_old_name: "Previous name",
+    tip_score: "Match points, as on the scoreboard",
     me_unknown: "Your ID is unknown: open Settings",
 
     search_hint: "Search…",

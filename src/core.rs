@@ -32,6 +32,9 @@ pub struct VoteEntryData {
     pub name: String,
     pub relation: Relation,
     pub team: i64,
+    /// Points de la partie : seulement affichés pour reconnaître les joueurs
+    /// (pseudos anonymisés), comme sur le tableau des scores.
+    pub score: i64,
     pub known_toxic: i64,
 }
 
@@ -276,10 +279,12 @@ impl Core {
                 name: p.name.clone(),
                 relation: p.relation,
                 team: p.team,
+                score: p.score,
                 known_toxic: self.stats.get(&p.id).map(|s| s.toxic).unwrap_or(0),
             })
             .collect();
-        entries.sort_by_key(|e| (e.relation != Relation::Against, e.team));
+        // Même ordre que le tableau des scores : par équipe, meilleur score en haut.
+        entries.sort_by_key(|e| (e.relation != Relation::Against, e.team, std::cmp::Reverse(e.score)));
         self.refresh_stats();
         let mut s = self.shared.lock().unwrap();
         s.db_version += 1;
