@@ -3,7 +3,7 @@
 ; Installation par utilisateur : aucun droit administrateur nécessaire.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.0"
 #endif
 #define AppName "RL_Reputation"
 #define AppExe "rl_reputation.exe"
