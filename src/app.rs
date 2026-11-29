@@ -1,0 +1,1929 @@
+use crate::core::{self as rec, LiveView, SharedRef};
+use crate::db::{self, Db, MatchRow, NameRow, PlayerMatchRow, PlayerStats, Relation};
+use crate::gamepad::{self, Btn, Modifier, PadKind, PadMsg};
+use crate::i18n::{fmt, t, Lang, T};
+use crate::rl_paths::{self, Detected, StatsIni};
+use crate::settings::{self, Settings, TimeoutAction, VoteDisplay, APP_NAME};
+use crate::stats_api;
+use crate::system;
+use crate::widgets::{self as w, BLUE, CARD, CARD_HI, DIM, GREEN, ORANGE, RED, TEXT};
+use eframe::egui::{self, Color32, CornerRadius, RichText};
+use egui_phosphor::regular as ph;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn fmt_date(ts: i64, lang: Lang, short: bool) -> String {
+    use chrono::TimeZone;
+    let Some(d) = chrono::Local.timestamp_opt(ts, 0).single() else { return "?".into() };
+    let f = match (lang, short) {
+        (Lang::Fr, true) => "%d/%m %H:%M",
+        (Lang::Fr, false) => "%d/%m/%Y %H:%M",
+        (Lang::En, true) => "%m-%d %H:%M",
+        (Lang::En, false) => "%Y-%m-%d %H:%M",
+    };
+    d.format(f).to_string()
+}
+
+fn arena_name(a: &str) -> String {
+    let a = a.trim_end_matches("_P").trim_end_matches("_p");
+    a.replace('_', " ")
+}
+
+fn beep() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+        MessageBeep(MB_ICONASTERISK);
+    }
+}
+
+fn relation_icon(r: Relation, tr: &T) -> (String, Color32, &'static str) {
+    match r {
+        Relation::Against => (ph::SWORD.to_string(), ORANGE, tr.rel_against),
+        Relation::With => (ph::HANDSHAKE.to_string(), BLUE, tr.rel_with),
+        Relation::Unknown => (ph::QUESTION.to_string(), DIM, tr.rel_unknown),
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Live,
+    Players,
+    Matches,
+    Settings,
+    About,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum SortBy {
+    Recent,
+    Against,
+    Toxic,
+    Name,
+}
+
+/// Assistant de premier lancement.
+struct Wizard {
+    step: usize,
+    autostart: bool,
+}
+
+const WIZARD_STEPS: usize = 6;
+
+struct VoteEntry {
+    player_id: String,
+    name: String,
+    relation: Relation,
+    toxic: bool,
+    known_toxic: i64,
+}
+
+struct VoteSession {
+    match_guid: String,
+    entries: Vec<VoteEntry>,
+    cursor: usize,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum VoteAction {
+    Confirm,
+    Nobody,
+    Later,
+}
+
+struct PlayerDetail {
+    stats: PlayerStats,
+    names: Vec<NameRow>,
+    matches: Vec<PlayerMatchRow>,
+    notes: String,
+}
+
+pub struct App {
+    settings: Settings,
+    db: Option<Db>,
+    db_error: Option<String>,
+    shared: SharedRef,
+    db_version: u64,
+    pad_rx: Receiver<PadMsg>,
+    api_target: Arc<Mutex<(String, u16)>>,
+    api_reconnect: Arc<AtomicBool>,
+    pad_modifier: Arc<AtomicU8>,
+    api_connected: bool,
+    pad_status: Option<PadKind>,
+    pad_kind: PadKind,
+
+    detected: Detected,
+    ini: Option<StatsIni>,
+    live: Option<LiveView>,
+    vote: Option<VoteSession>,
+    /// Re-cacher la fenêtre une fois le vote fermé (elle était dans la barre).
+    rehide_after_vote: bool,
+    vote_pos: Option<egui::Pos2>,
+    vote_dragged: bool,
+    tab: Tab,
+
+    players: Vec<PlayerStats>,
+    players_dirty: bool,
+    search: String,
+    sort: SortBy,
+    detail: Option<PlayerDetail>,
+
+    matches: Vec<MatchRow>,
+    matches_dirty: bool,
+    only_pending: bool,
+    pending: i64,
+
+    toast: Option<(String, Instant)>,
+
+    tray: Option<system::Tray>,
+    tray_lang: Lang,
+    start_hidden: bool,
+    frames: u64,
+    autostart: bool,
+    wizard: Option<Wizard>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+        let settings = Settings::load();
+        let _ = std::fs::create_dir_all(settings::data_dir());
+        let (db, db_error) = match Db::open(&settings::db_path()) {
+            Ok(db) => (Some(db), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        cc.egui_ctx.set_zoom_factor(settings.ui_scale);
+
+        // HWND de la fenêtre principale : pour la cacher / l'afficher depuis la barre.
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(h) = h.as_raw() {
+                    system::set_main_hwnd(h.hwnd.get());
+                }
+            }
+        }
+
+        let ctx = cc.egui_ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+
+        // Enregistreur en arrière-plan : continue même fenêtre cachée.
+        let shared: SharedRef = Arc::default();
+        let api_target = Arc::new(Mutex::new((settings.host.clone(), settings.port)));
+        let api_reconnect = Arc::new(AtomicBool::new(false));
+        let (api_tx, api_rx) = channel();
+        stats_api::spawn(api_target.clone(), api_reconnect.clone(), api_tx, repaint.clone());
+        rec::spawn(settings::db_path(), api_rx, shared.clone(), repaint.clone());
+
+        let tr = t(settings.lang);
+        let tray = system::create_tray(tr.tray_open, tr.tray_quit, repaint.clone());
+        if system::autostart_value().is_some() {
+            system::sync_autostart(settings.autostart_hidden);
+        }
+        let wizard = (!settings.onboarded).then_some(Wizard { step: 0, autostart: true });
+
+        let pad_modifier = Arc::new(AtomicU8::new(settings.modifier.to_u8()));
+        let (pad_tx, pad_rx) = channel();
+        gamepad::spawn(pad_modifier.clone(), pad_tx, repaint);
+
+        let detected = rl_paths::detect(&settings.log_path_override);
+        let ini = detected.install_dir.as_deref().and_then(rl_paths::read_stats_ini);
+
+        let mut app = App {
+            tray_lang: settings.lang,
+            settings,
+            db,
+            db_error,
+            shared,
+            db_version: 0,
+            pad_rx,
+            api_target,
+            api_reconnect,
+            pad_modifier,
+            api_connected: false,
+            pad_status: None,
+            pad_kind: PadKind::Xbox,
+            detected,
+            ini,
+            live: None,
+            vote: None,
+            rehide_after_vote: false,
+            vote_pos: None,
+            vote_dragged: false,
+            tab: Tab::Live,
+            players: vec![],
+            players_dirty: true,
+            search: String::new(),
+            sort: SortBy::Recent,
+            detail: None,
+            matches: vec![],
+            matches_dirty: true,
+            only_pending: false,
+            pending: 0,
+            toast: None,
+            tray,
+            start_hidden: start_hidden && wizard.is_none(),
+            frames: 0,
+            autostart: system::autostart_value().is_some(),
+            wizard,
+        };
+        app.refresh_pending();
+        app.push_config();
+        app
+    }
+
+    /// Envoie à l'enregistreur la config dont il a besoin.
+    fn push_config(&self) {
+        let my_id = self.my_id();
+        let mut s = self.shared.lock().unwrap();
+        s.my_id = my_id;
+        s.record_offline = self.settings.record_offline;
+        s.vote_popup = self.settings.vote_popup;
+        s.overlay = self.settings.vote_display == VoteDisplay::Overlay;
+    }
+
+    fn tr(&self) -> &'static T {
+        t(self.settings.lang)
+    }
+
+    fn my_id(&self) -> Option<String> {
+        let o = self.settings.my_id_override.trim();
+        if !o.is_empty() {
+            return Some(o.to_string());
+        }
+        self.detected.my_id.clone()
+    }
+
+    fn api_disabled_in_ini(&self) -> bool {
+        self.ini.as_ref().is_some_and(|i| i.packet_rate.unwrap_or(0.0) <= 0.0)
+    }
+
+    fn toast(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()));
+    }
+
+    /// Recharge les listes. `local` : l'écriture vient de l'interface, il faut
+    /// aussi prévenir l'enregistreur (stats du match en direct).
+    fn mark_dirty(&mut self, local: bool) {
+        self.players_dirty = true;
+        self.matches_dirty = true;
+        self.refresh_pending();
+        if local {
+            self.shared.lock().unwrap().refresh_stats = true;
+        }
+        if let Some(id) = self.detail.as_ref().map(|d| d.stats.id.clone()) {
+            self.open_detail(&id);
+        }
+    }
+
+    fn refresh_pending(&mut self) {
+        self.pending = self.db.as_ref().map(|d| d.pending_votes()).unwrap_or(0);
+    }
+
+    // ------------------------------------------------------------------
+    // Événements
+    // ------------------------------------------------------------------
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        // Manette d'abord : les appuis faits pendant que la fenêtre était
+        // cachée ne doivent pas s'appliquer au vote qui va s'ouvrir.
+        while let Ok(m) = self.pad_rx.try_recv() {
+            match m {
+                PadMsg::Connected(k) => {
+                    self.pad_status = k;
+                    if let Some(k) = k {
+                        self.pad_kind = k;
+                    }
+                }
+                PadMsg::Pressed(b, k) => {
+                    self.pad_kind = k;
+                    self.on_pad(b);
+                }
+            }
+        }
+
+        self.push_config();
+        let (votes, version, error, woke) = {
+            let mut s = self.shared.lock().unwrap();
+            self.api_connected = s.api_connected;
+            self.live = s.live.clone();
+            (std::mem::take(&mut s.votes), s.db_version, s.error.take(), std::mem::take(&mut s.woke_for_vote))
+        };
+        if let Some(e) = error {
+            let msg = format!("{} : {e}", self.tr().error);
+            self.toast(msg);
+        }
+        if version != self.db_version {
+            self.db_version = version;
+            self.mark_dirty(false);
+        }
+        // Seul le dernier match encore « frais » ouvre un vote ; les autres
+        // restent à voter dans l'onglet Matchs.
+        let timeout = Duration::from_secs(self.settings.vote_timeout_secs.max(5) as u64);
+        if let Some(req) = votes.into_iter().rev().find(|r| r.at.elapsed() < timeout) {
+            if self.settings.vote_popup {
+                let entries = req
+                    .entries
+                    .into_iter()
+                    .map(|e| VoteEntry {
+                        player_id: e.player_id,
+                        name: e.name,
+                        relation: e.relation,
+                        toxic: false,
+                        known_toxic: e.known_toxic,
+                    })
+                    .collect();
+                self.open_vote(req.guid, entries, ctx);
+                self.rehide_after_vote |= woke;
+            }
+        } else if woke {
+            system::hide_main_window();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Vote
+    // ------------------------------------------------------------------
+
+    fn open_vote(&mut self, guid: String, entries: Vec<VoteEntry>, ctx: &egui::Context) {
+        if self.vote.is_some() {
+            self.close_vote(VoteAction::Later);
+        }
+        self.vote = Some(VoteSession {
+            match_guid: guid,
+            entries,
+            cursor: 0,
+            deadline: Instant::now() + Duration::from_secs(self.settings.vote_timeout_secs.max(5) as u64),
+        });
+        if self.settings.vote_display == VoteDisplay::InApp {
+            // Pas de focus forcé (ça sortirait le jeu du plein écran) : on fait juste clignoter.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        if self.settings.sound {
+            beep();
+        }
+    }
+
+    fn test_vote(&mut self, ctx: &egui::Context) {
+        let names = [("Rival_1", 1, Relation::Against, 2), ("Rival_2", 1, Relation::Against, 0), ("Mate", 0, Relation::With, 0)];
+        let entries = names
+            .iter()
+            .map(|(n, _team, rel, k)| VoteEntry {
+                player_id: String::new(),
+                name: n.to_string(),
+                relation: *rel,
+                toxic: false,
+                known_toxic: *k,
+            })
+            .collect();
+        self.open_vote(String::new(), entries, ctx);
+    }
+
+    fn on_pad(&mut self, b: Btn) {
+        let Some(v) = &mut self.vote else { return };
+        if let Some(a) = apply_vote_input(v, b) {
+            self.close_vote(a);
+        }
+    }
+
+    fn close_vote(&mut self, action: VoteAction) {
+        let Some(v) = self.vote.take() else { return };
+        if let Some(p) = self.vote_pos.take().filter(|_| self.vote_dragged) {
+            self.settings.popup_pos = [p.x, p.y];
+            self.settings.save();
+        }
+        self.vote_dragged = false;
+        if std::mem::take(&mut self.rehide_after_vote) {
+            system::hide_main_window();
+        }
+        if v.match_guid.is_empty() {
+            return; // vote de test
+        }
+        let Some(db) = &self.db else { return };
+        for e in &v.entries {
+            let vote = match action {
+                VoteAction::Confirm => Some(e.toxic),
+                VoteAction::Nobody => Some(false),
+                VoteAction::Later => continue,
+            };
+            let _ = db.set_vote(&v.match_guid, &e.player_id, vote);
+        }
+        if !matches!(action, VoteAction::Later) {
+            let msg = format!("{} {}", ph::CHECK_CIRCLE, self.tr().vote_saved);
+            self.toast(msg);
+        }
+        self.mark_dirty(true);
+    }
+
+    fn check_vote_timeout(&mut self) {
+        if self.vote.as_ref().is_some_and(|v| Instant::now() >= v.deadline) {
+            let a = match self.settings.timeout_action {
+                TimeoutAction::KeepPending => VoteAction::Later,
+                TimeoutAction::NotToxic => VoteAction::Nobody,
+            };
+            self.close_vote(a);
+        }
+    }
+
+    fn overlay_window(&mut self, ctx: &egui::Context) {
+        let Some(vote) = self.vote.as_mut() else { return };
+        let tr = t(self.settings.lang);
+        // Taille en points : egui applique déjà le zoom de l'interface.
+        let n = vote.entries.len() as f32;
+        let size = [520.0, (168.0 + 52.0 * n).min(760.0)];
+        let (modifier, kind) = (self.settings.modifier, self.pad_kind);
+        let mut action = None;
+        let mut new_pos = None;
+        let mut dragged = false;
+
+        let builder = egui::ViewportBuilder::default()
+            .with_title(format!("{APP_NAME} — {}", tr.vote_title))
+            .with_inner_size(size)
+            .with_position(self.settings.popup_pos)
+            .with_always_on_top()
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_active(false);
+
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("rlrep_vote"), builder, |ctx, _| {
+            new_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+            action = vote_keys(ctx, vote);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(w::PANEL).inner_margin(egui::Margin::same(12)))
+                .show(ctx, |ui| {
+                    let (a, d) = vote_card(ui, vote, tr, modifier, kind);
+                    action = action.or(a);
+                    dragged = d;
+                });
+            if ctx.input(|i| i.viewport().close_requested()) {
+                action = Some(VoteAction::Later);
+            }
+        });
+        if dragged {
+            self.vote_dragged = true;
+        }
+        if self.vote_dragged && new_pos.is_some() {
+            self.vote_pos = new_pos;
+        }
+        if let Some(a) = action {
+            self.close_vote(a);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Barre du haut
+    // ------------------------------------------------------------------
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        let tr = self.tr();
+        egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::new().fill(w::PANEL).inner_margin(egui::Margin::symmetric(14, 10)))
+            .show(ctx, |ui| {
+                let narrow = ui.available_width() < 780.0;
+                ui.horizontal(|ui| {
+                    let logo = if narrow { ph::SKULL.to_string() } else { format!("{}  {APP_NAME}", ph::SKULL) };
+                    ui.label(RichText::new(logo).strong().size(21.0).color(RED));
+                    ui.add_space(10.0);
+                    for (tab, icon, label) in [
+                        (Tab::Live, ph::BROADCAST, tr.tab_live),
+                        (Tab::Players, ph::USERS, tr.tab_players),
+                        (Tab::Matches, ph::LIST_BULLETS, tr.tab_matches),
+                        (Tab::Settings, ph::GEAR_SIX, tr.tab_settings),
+                        (Tab::About, ph::INFO, tr.tab_about),
+                    ] {
+                        let text = if narrow { icon.to_string() } else { format!("{icon}  {label}") };
+                        let r = ui.selectable_value(&mut self.tab, tab, RichText::new(text).size(16.0));
+                        if narrow {
+                            r.on_hover_text(label);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (txt, col, tip) = match self.pad_status {
+                            Some(PadKind::PlayStation) => (format!("{} PS", ph::GAME_CONTROLLER), GREEN, tr.tip_pad),
+                            Some(PadKind::Xbox) => (format!("{} Xbox", ph::GAME_CONTROLLER), GREEN, tr.tip_pad),
+                            None => (ph::GAME_CONTROLLER.to_string(), DIM, tr.tip_pad_none),
+                        };
+                        ui.label(RichText::new(txt).size(17.0).color(col)).on_hover_text(tip);
+                        ui.add_space(6.0);
+                        let (icon, col, tip) = if self.api_connected {
+                            (ph::LINK, GREEN, tr.tip_api_on)
+                        } else {
+                            (ph::LINK_BREAK, ORANGE, tr.tip_api_off)
+                        };
+                        ui.label(RichText::new(icon).size(19.0).color(col)).on_hover_text(tip);
+                        if self.pending > 0 {
+                            ui.add_space(6.0);
+                            let r = ui
+                                .add(egui::Button::new(RichText::new(format!("{} {}", ph::HOURGLASS, self.pending)).color(ORANGE)).frame(false))
+                                .on_hover_text(tr.tip_pending);
+                            if r.clicked() {
+                                self.tab = Tab::Matches;
+                                self.only_pending = true;
+                                self.matches_dirty = true;
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    // ------------------------------------------------------------------
+    // Direct
+    // ------------------------------------------------------------------
+
+    fn live_tab(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        ui.horizontal(|ui| match self.my_id() {
+            Some(id) => {
+                let name = self.detected.my_name.clone().unwrap_or_else(|| "?".into());
+                ui.label(RichText::new(format!("{}  {name}", ph::IDENTIFICATION_CARD)).color(DIM)).on_hover_text(id);
+            }
+            None => {
+                ui.label(RichText::new(format!("{}  {}", ph::WARNING, tr.me_unknown)).color(ORANGE));
+            }
+        });
+        ui.add_space(8.0);
+
+        let Some(m) = &self.live else {
+            ui.add_space(50.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(ph::BROADCAST).size(64.0).color(Color32::from_rgb(70, 72, 88)));
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr.live_none).size(22.0).color(TEXT));
+                ui.label(RichText::new(tr.live_help).color(DIM));
+                if self.api_disabled_in_ini() {
+                    ui.add_space(14.0);
+                    if ui.button(RichText::new(format!("{}  {}", ph::WARNING, tr.live_api_off)).color(ORANGE)).clicked() {
+                        self.tab = Tab::Settings;
+                    }
+                }
+            });
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{}  {}", ph::MAP_PIN, arena_name(&m.arena))).strong().size(19.0));
+            if m.ended {
+                ui.label(RichText::new(format!("{} {}", ph::CHECK_CIRCLE, tr.live_over)).color(GREEN));
+            }
+        });
+        ui.add_space(8.0);
+        if ui.available_width() > 820.0 {
+            ui.columns(2, |cols| {
+                self.team_card(&mut cols[0], m, 0);
+                self.team_card(&mut cols[1], m, 1);
+            });
+        } else {
+            self.team_card(ui, m, 0);
+            ui.add_space(8.0);
+            self.team_card(ui, m, 1);
+        }
+    }
+
+    fn team_card(&self, ui: &mut egui::Ui, m: &LiveView, team: i64) {
+        let tr = self.tr();
+        let color = w::team_color(team);
+        w::card().stroke(egui::Stroke::new(1.5_f32, color.gamma_multiply(0.5))).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(if team == 0 { tr.team_blue } else { tr.team_orange }).strong().size(18.0).color(color));
+            ui.add_space(4.0);
+            for lp in m.players.iter().filter(|lp| lp.p.team == team) {
+                let p = &lp.p;
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&p.name).strong().size(17.0).color(TEXT));
+                    if lp.is_me {
+                        w::badge(ui, tr.you, Color32::from_rgb(60, 62, 78), TEXT);
+                    } else {
+                        match &lp.stats {
+                            Some(s) if s.matches > 0 => {
+                                if s.toxic > 0 {
+                                    ui.label(RichText::new(format!("{} {}", ph::SKULL, s.toxic)).strong().size(17.0).color(RED))
+                                        .on_hover_text(fmt(tr.tip_toxic_fmt, &[("n", &s.toxic)]));
+                                }
+                                ui.label(RichText::new(format!("{} {}  {} {}", ph::SWORD, s.against, ph::HANDSHAKE, s.with)).color(DIM))
+                                    .on_hover_text(fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)]));
+                                if s.name != p.name {
+                                    ui.label(RichText::new(format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, s.name)).italics().color(DIM))
+                                        .on_hover_text(tr.tip_old_name);
+                                }
+                            }
+                            _ => {
+                                w::badge(ui, &format!("{} {}", ph::STAR, tr.new_player), Color32::from_rgb(70, 55, 20), ORANGE);
+                            }
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        w::platform_badge(ui, rl_paths::platform_of(&p.primary_id));
+                    });
+                });
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Joueurs
+    // ------------------------------------------------------------------
+
+    fn players_tab(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        if self.players_dirty {
+            self.players = self.db.as_ref().and_then(|d| d.all_stats().ok()).unwrap_or_default();
+            self.players_dirty = false;
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text(format!("{}  {}", ph::MAGNIFYING_GLASS, tr.search_hint))
+                    .desired_width(240.0),
+            );
+            egui::ComboBox::from_id_salt("sort")
+                .selected_text(match self.sort {
+                    SortBy::Recent => format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, tr.sort_recent),
+                    SortBy::Against => format!("{} {}", ph::SWORD, tr.sort_against),
+                    SortBy::Toxic => format!("{} {}", ph::SKULL, tr.sort_toxic),
+                    SortBy::Name => format!("{} {}", ph::TEXT_AA, tr.sort_name),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.sort, SortBy::Recent, format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, tr.sort_recent));
+                    ui.selectable_value(&mut self.sort, SortBy::Against, format!("{} {}", ph::SWORD, tr.sort_against));
+                    ui.selectable_value(&mut self.sort, SortBy::Toxic, format!("{} {}", ph::SKULL, tr.sort_toxic));
+                    ui.selectable_value(&mut self.sort, SortBy::Name, format!("{} {}", ph::TEXT_AA, tr.sort_name));
+                });
+            ui.label(RichText::new(format!("{} {}", ph::USERS, self.players.len())).color(DIM));
+        });
+        ui.add_space(8.0);
+        if self.players.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(ph::USERS).size(56.0).color(Color32::from_rgb(70, 72, 88)));
+                ui.label(RichText::new(tr.no_players).color(DIM));
+            });
+            return;
+        }
+        let q = self.search.to_lowercase();
+        let mut list: Vec<&PlayerStats> = self
+            .players
+            .iter()
+            .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.id.to_lowercase().contains(&q))
+            .collect();
+        match self.sort {
+            SortBy::Recent => list.sort_by_key(|p| std::cmp::Reverse(p.last_seen)),
+            SortBy::Against => list.sort_by_key(|p| std::cmp::Reverse((p.against, p.last_seen))),
+            SortBy::Toxic => list.sort_by_key(|p| std::cmp::Reverse((p.toxic, p.last_seen))),
+            SortBy::Name => list.sort_by_key(|p| p.name.to_lowercase()),
+        }
+        let lang = self.settings.lang;
+        let wide = ui.available_width() > 640.0;
+        let selected = self.detail.as_ref().map(|d| d.stats.id.clone());
+        let mut clicked: Option<String> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            w::card().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let cols = if wide { 7 } else { 4 };
+                let gap = ((ui.available_width() - 620.0) / cols as f32).clamp(16.0, 70.0);
+                egui::Grid::new("players").striped(true).num_columns(cols).spacing([gap, 8.0]).min_col_width(28.0).show(ui, |ui| {
+                    let head = |ui: &mut egui::Ui, icon: &str, tip: &str| {
+                        ui.label(RichText::new(icon).strong().color(DIM).size(17.0)).on_hover_text(tip);
+                    };
+                    ui.label(RichText::new(tr.col_name).strong().color(DIM));
+                    if wide {
+                        head(ui, ph::GAME_CONTROLLER, tr.tip_platform);
+                    }
+                    head(ui, ph::SWORD, tr.tip_against);
+                    if wide {
+                        head(ui, ph::HANDSHAKE, tr.tip_with);
+                        head(ui, ph::TROPHY, tr.tip_record);
+                    }
+                    head(ui, ph::SKULL, tr.tip_toxic_col);
+                    head(ui, ph::CALENDAR, tr.tip_last);
+                    ui.end_row();
+
+                    for p in list {
+                        ui.horizontal(|ui| {
+                            let mut name = RichText::new(&p.name).strong().size(16.0);
+                            if p.toxic > 0 {
+                                name = name.color(RED);
+                            }
+                            if ui.selectable_label(selected.as_deref() == Some(&p.id), name).clicked() {
+                                clicked = Some(p.id.clone());
+                            }
+                            if p.names_count > 1 {
+                                ui.label(RichText::new(format!("{}{}", ph::CLOCK_COUNTER_CLOCKWISE, p.names_count - 1)).small().color(DIM))
+                                    .on_hover_text(tr.d_names);
+                            }
+                        });
+                        if wide {
+                            w::platform_badge(ui, &p.platform);
+                        }
+                        ui.label(p.against.to_string());
+                        if wide {
+                            ui.label(p.with.to_string());
+                            ui.label(
+                                RichText::new(format!("{}-{}", p.wins_against, p.losses_against)).color(
+                                    if p.wins_against > p.losses_against {
+                                        GREEN
+                                    } else if p.wins_against < p.losses_against {
+                                        RED
+                                    } else {
+                                        TEXT
+                                    },
+                                ),
+                            );
+                        }
+                        if p.toxic > 0 {
+                            ui.label(RichText::new(format!("{} {}", ph::SKULL, p.toxic)).strong().color(RED));
+                        } else {
+                            ui.label(RichText::new("—").color(DIM));
+                        }
+                        ui.label(RichText::new(fmt_date(p.last_seen, lang, true)).color(DIM)).on_hover_text(fmt_date(p.last_seen, lang, false));
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        if let Some(id) = clicked {
+            self.open_detail(&id);
+        }
+    }
+
+    fn open_detail(&mut self, id: &str) {
+        let Some(db) = &self.db else { return };
+        let Ok(Some(stats)) = db.stats(id) else {
+            self.detail = None;
+            return;
+        };
+        let notes = match &self.detail {
+            Some(d) if d.stats.id == id => d.notes.clone(),
+            _ => stats.notes.clone(),
+        };
+        self.detail = Some(PlayerDetail {
+            names: db.names(id).unwrap_or_default(),
+            matches: db.player_matches(id).unwrap_or_default(),
+            notes,
+            stats,
+        });
+    }
+
+    fn detail_panel(&mut self, ctx: &egui::Context) {
+        let tr = self.tr();
+        let lang = self.settings.lang;
+        let mut close = false;
+        let mut save_notes: Option<(String, String)> = None;
+        let mut vote_change: Option<(String, String, Option<bool>)> = None;
+        let Some(d) = &mut self.detail else { return };
+        egui::SidePanel::right("detail")
+            .default_width(400.0)
+            .min_width(320.0)
+            .resizable(true)
+            .frame(egui::Frame::new().fill(w::PANEL).inner_margin(egui::Margin::same(14)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&d.stats.name).strong().size(22.0).color(if d.stats.toxic > 0 { RED } else { TEXT }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(RichText::new(ph::X).size(16.0)).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    w::platform_badge(ui, &d.stats.platform);
+                    let short: String = rl_paths::id_key(&d.stats.id).chars().take(26).collect();
+                    ui.label(RichText::new(short).small().color(DIM)).on_hover_text(&d.stats.id);
+                    if ui.small_button(ph::COPY).on_hover_text(tr.tip_copy).clicked() {
+                        ui.ctx().copy_text(d.stats.id.clone());
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let s = &d.stats;
+                    ui.label(RichText::new(format!("{} {}", ph::SWORD, s.against)).size(17.0)).on_hover_text(tr.tip_against);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{} {}", ph::HANDSHAKE, s.with)).size(17.0)).on_hover_text(tr.tip_with);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{} {}-{}", ph::TROPHY, s.wins_against, s.losses_against)).size(17.0)).on_hover_text(tr.tip_record);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{} {}", ph::SKULL, s.toxic)).size(17.0).color(if s.toxic > 0 { RED } else { DIM }))
+                        .on_hover_text(tr.tip_toxic_col);
+                });
+                ui.label(RichText::new(format!("{} {}", ph::CALENDAR, fmt_date(d.stats.first_seen, lang, false))).color(DIM))
+                    .on_hover_text(tr.tip_first);
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    w::section_title(ui, ph::CLOCK_COUNTER_CLOCKWISE, tr.d_names);
+                    for n in &d.names {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&n.name).strong());
+                            ui.label(RichText::new(format!("{} – {}", fmt_date(n.first_seen, lang, true), fmt_date(n.last_seen, lang, true))).small().color(DIM));
+                        });
+                    }
+                    ui.add_space(10.0);
+                    w::section_title(ui, ph::NOTE_PENCIL, tr.d_notes);
+                    ui.add(egui::TextEdit::multiline(&mut d.notes).desired_rows(3).desired_width(f32::INFINITY));
+                    if d.notes != d.stats.notes && ui.button(format!("{} {}", ph::CHECK, tr.save)).clicked() {
+                        save_notes = Some((d.stats.id.clone(), d.notes.clone()));
+                    }
+                    ui.add_space(10.0);
+                    w::section_title(ui, ph::LIST_BULLETS, tr.d_matches);
+                    for m in &d.matches {
+                        w::card().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let (icon, col, tip) = relation_icon(m.relation, tr);
+                                ui.label(RichText::new(icon).color(col)).on_hover_text(tip);
+                                result_icon(ui, tr, m.won, m.abandoned);
+                                ui.label(fmt_date(m.ended_at, lang, true));
+                                ui.label(RichText::new(arena_name(&m.arena)).color(DIM));
+                                if m.name != d.stats.name {
+                                    ui.label(RichText::new(format!("« {} »", m.name)).italics().color(DIM));
+                                }
+                            });
+                            if let Some(v) = vote_selector(ui, tr, m.toxic) {
+                                vote_change = Some((m.guid.clone(), d.stats.id.clone(), v));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+        if close {
+            self.detail = None;
+        }
+        if let Some((id, notes)) = save_notes {
+            if let Some(db) = &self.db {
+                let _ = db.set_notes(&id, &notes);
+            }
+            if let Some(d) = &mut self.detail {
+                d.stats.notes = notes;
+            }
+            self.players_dirty = true;
+        }
+        if let Some((guid, id, v)) = vote_change {
+            if let Some(db) = &self.db {
+                let _ = db.set_vote(&guid, &id, v);
+            }
+            self.mark_dirty(true);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Matchs
+    // ------------------------------------------------------------------
+
+    fn matches_tab(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let lang = self.settings.lang;
+        if ui.checkbox(&mut self.only_pending, format!("{} {}", ph::HOURGLASS, tr.only_pending)).changed() {
+            self.matches_dirty = true;
+        }
+        if self.matches_dirty {
+            self.matches = self.db.as_ref().and_then(|d| d.matches(500, self.only_pending).ok()).unwrap_or_default();
+            self.matches_dirty = false;
+        }
+        ui.add_space(8.0);
+        if self.matches.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(ph::LIST_BULLETS).size(56.0).color(Color32::from_rgb(70, 72, 88)));
+                ui.label(RichText::new(tr.no_matches).color(DIM));
+            });
+            return;
+        }
+        let mut vote_change: Option<(String, String, Option<bool>)> = None;
+        let mut open_player: Option<String> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for m in &self.matches {
+                let pending = m.players.iter().filter(|p| p.toxic.is_none()).count();
+                let toxic = m.players.iter().filter(|p| p.toxic == Some(true)).count();
+                let (res_icon, res) = match db::won(m.my_team, m.winner_team) {
+                    Some(true) => (ph::TROPHY, tr.res_win),
+                    Some(false) => (ph::X_CIRCLE, tr.res_loss),
+                    None => (ph::MINUS, "—"),
+                };
+                let mut header = format!("{}    {} {}    {} {}", fmt_date(m.ended_at, lang, true), ph::MAP_PIN, arena_name(&m.arena), res_icon, res);
+                if m.abandoned {
+                    header.push_str(&format!(" ({})", tr.abandoned));
+                }
+                if toxic > 0 {
+                    header.push_str(&format!("    {} {toxic}", ph::SKULL));
+                }
+                if pending > 0 {
+                    header.push_str(&format!("    {} {pending}", ph::HOURGLASS));
+                }
+                let col = if toxic > 0 { RED } else if pending > 0 { ORANGE } else { TEXT };
+                w::card().inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::CollapsingHeader::new(RichText::new(header).color(col))
+                        .id_salt(&m.guid)
+                        .default_open(pending > 0 && self.only_pending)
+                        .show(ui, |ui| {
+                            egui::Grid::new(("mp", &m.guid)).num_columns(4).spacing([14.0, 6.0]).show(ui, |ui| {
+                                for p in &m.players {
+                                    let (icon, c, tip) = relation_icon(p.relation, tr);
+                                    ui.label(RichText::new(icon).color(c)).on_hover_text(tip);
+                                    if ui.link(RichText::new(&p.name).strong().color(w::team_color(p.team))).clicked() {
+                                        open_player = Some(p.player_id.clone());
+                                    }
+                                    ui.label(RichText::new(format!("{} {}  {} {}", ph::STAR, p.score, ph::SOCCER_BALL, p.goals)).color(DIM));
+                                    if let Some(v) = vote_selector(ui, tr, p.toxic) {
+                                        vote_change = Some((m.guid.clone(), p.player_id.clone(), v));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                });
+                ui.add_space(6.0);
+            }
+        });
+        if let Some((guid, id, v)) = vote_change {
+            if let Some(db) = &self.db {
+                let _ = db.set_vote(&guid, &id, v);
+            }
+            self.mark_dirty(true);
+        }
+        if let Some(id) = open_player {
+            self.open_detail(&id);
+            self.tab = Tab::Players;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Réglages
+    // ------------------------------------------------------------------
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let tr = self.tr();
+        let before = self.settings.clone();
+        let mut test = false;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let wide = ui.available_width() > 860.0;
+            let col_w = if wide { (ui.available_width() - 14.0) / 2.0 } else { ui.available_width() };
+
+            let general = |s: &mut Self, ui: &mut egui::Ui| {
+                w::card().show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    w::section_title(ui, ph::GEAR_SIX, tr.s_general);
+                    egui::Grid::new("g_general").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                        ui.label(format!("{}  {}", ph::TRANSLATE, tr.s_lang));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut s.settings.lang, Lang::Fr, "Français");
+                            ui.selectable_value(&mut s.settings.lang, Lang::En, "English");
+                        });
+                        ui.end_row();
+                        ui.label(format!("{}  {}", ph::TEXT_AA, tr.s_scale));
+                        ui.add(
+                            egui::Slider::new(&mut s.settings.ui_scale, 0.8..=1.8)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                        );
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    if ui.button(format!("{}  {}", ph::HAND_WAVING, tr.s_intro)).clicked() {
+                        s.wizard = Some(Wizard { step: 0, autostart: s.autostart });
+                    }
+                });
+            };
+
+            let vote = |s: &mut Self, ui: &mut egui::Ui, test: &mut bool| {
+                w::card().show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    w::section_title(ui, ph::SKULL, tr.s_vote);
+                    egui::Grid::new("g_vote").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                        ui.label(format!("{}  {}", ph::BELL, tr.s_enabled));
+                        ui.checkbox(&mut s.settings.vote_popup, "");
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::MONITOR, tr.s_display));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut s.settings.vote_display, VoteDisplay::InApp, format!("{} {}", ph::APP_WINDOW, tr.s_inapp))
+                                .on_hover_text(tr.tip_inapp);
+                            ui.selectable_value(&mut s.settings.vote_display, VoteDisplay::Overlay, format!("{} {}", ph::PICTURE_IN_PICTURE, tr.s_overlay))
+                                .on_hover_text(tr.tip_overlay);
+                            w::info(ui, if s.settings.vote_display == VoteDisplay::InApp { tr.tip_inapp } else { tr.tip_overlay });
+                        });
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::GAME_CONTROLLER, tr.s_hold));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("modifier").selected_text(s.settings.modifier.label()).show_ui(ui, |ui| {
+                                for m in Modifier::ALL {
+                                    ui.selectable_value(&mut s.settings.modifier, m, m.label());
+                                }
+                            });
+                            w::info(ui, tr.tip_hold);
+                        });
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::TIMER, tr.s_timeout));
+                        ui.add(egui::Slider::new(&mut s.settings.vote_timeout_secs, 10..=300).suffix(" s"));
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::HOURGLASS, tr.s_on_timeout));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut s.settings.timeout_action, TimeoutAction::KeepPending, tr.s_ta_pending);
+                            ui.selectable_value(&mut s.settings.timeout_action, TimeoutAction::NotToxic, tr.s_ta_fine);
+                        });
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::SPEAKER_HIGH, tr.s_sound));
+                        ui.checkbox(&mut s.settings.sound, "");
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::WIFI_SLASH, tr.s_offline));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut s.settings.record_offline, "");
+                            w::info(ui, tr.tip_offline);
+                        });
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{}  {}", ph::PLAY, tr.s_test)).clicked() {
+                            *test = true;
+                        }
+                        let (txt, col) = match s.pad_status {
+                            Some(PadKind::PlayStation) => (format!("{} PS", ph::GAME_CONTROLLER), GREEN),
+                            Some(PadKind::Xbox) => (format!("{} Xbox", ph::GAME_CONTROLLER), GREEN),
+                            None => (format!("{} —", ph::GAME_CONTROLLER), DIM),
+                        };
+                        ui.label(RichText::new(txt).color(col));
+                        w::info(ui, tr.s_pads_info);
+                    });
+                });
+            };
+
+            let api = |s: &mut Self, ui: &mut egui::Ui| {
+                w::card().show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    ui.horizontal(|ui| {
+                        w::section_title(ui, ph::LINK, tr.s_api);
+                        w::info(ui, tr.tip_api);
+                    });
+                    match s.ini.clone() {
+                        Some(ini) => {
+                            match ini.packet_rate {
+                                Some(r) if r > 0.0 => {
+                                    ui.label(RichText::new(format!("{} {}", ph::CHECK_CIRCLE, fmt(tr.s_api_on_fmt, &[("n", &r)]))).color(GREEN))
+                                        .on_hover_text(ini.path.display().to_string());
+                                }
+                                _ => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("{} {}", ph::WARNING, tr.s_api_off)).strong().color(ORANGE))
+                                            .on_hover_text(ini.path.display().to_string());
+                                        if ui.button(RichText::new(format!("{} {}", ph::LIGHTNING, tr.s_enable)).strong()).clicked() {
+                                            match rl_paths::set_packet_rate(&ini.path, 30) {
+                                                Ok(()) => s.toast(format!("{} {}", ph::CHECK_CIRCLE, tr.s_enabled_ok)),
+                                                Err(e) => s.toast(format!("{} : {e}", tr.error)),
+                                            }
+                                            s.ini = s.detected.install_dir.as_deref().and_then(rl_paths::read_stats_ini);
+                                        }
+                                    });
+                                }
+                            }
+                            if let Some(p) = s.ini.as_ref().and_then(|i| i.port) {
+                                if p != s.settings.port {
+                                    ui.label(RichText::new(format!("{} {}", ph::WARNING, fmt(tr.s_port_mismatch_fmt, &[("n", &p)]))).color(ORANGE));
+                                }
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new(format!("{} {}", ph::WARNING, tr.s_rl_missing)).color(ORANGE));
+                        }
+                    }
+                    egui::CollapsingHeader::new(RichText::new(tr.s_advanced).color(DIM)).id_salt("api_adv").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(tr.s_host);
+                            ui.add(egui::TextEdit::singleline(&mut s.settings.host).desired_width(130.0));
+                            ui.label(tr.s_port);
+                            ui.add(egui::DragValue::new(&mut s.settings.port).range(1..=65535));
+                        });
+                    });
+                });
+            };
+
+            let identity = |s: &mut Self, ui: &mut egui::Ui| {
+                w::card().show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    w::section_title(ui, ph::IDENTIFICATION_CARD, tr.s_identity);
+                    match &s.detected.my_id {
+                        Some(id) => {
+                            let name = s.detected.my_name.clone().unwrap_or_else(|| "?".into());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{} {name}", ph::CHECK_CIRCLE)).color(GREEN));
+                                w::platform_badge(ui, rl_paths::platform_of(id));
+                            })
+                            .response
+                            .on_hover_text(id);
+                        }
+                        None => {
+                            ui.label(RichText::new(format!("{} {}", ph::WARNING, tr.s_not_detected)).color(ORANGE));
+                        }
+                    }
+                    egui::CollapsingHeader::new(RichText::new(tr.s_advanced).color(DIM)).id_salt("id_adv").show(ui, |ui| {
+                        ui.label(tr.s_my_id);
+                        ui.add(egui::TextEdit::singleline(&mut s.settings.my_id_override).hint_text("Epic|…|0").desired_width(f32::INFINITY));
+                        ui.label("Launch.log");
+                        let hint = s.detected.log_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                        ui.add(egui::TextEdit::singleline(&mut s.settings.log_path_override).hint_text(hint).desired_width(f32::INFINITY));
+                        if ui.button(format!("{} {}", ph::ARROWS_CLOCKWISE, tr.s_redetect)).clicked() {
+                            s.detected = rl_paths::detect(&s.settings.log_path_override);
+                            s.ini = s.detected.install_dir.as_deref().and_then(rl_paths::read_stats_ini);
+                        }
+                    });
+                });
+            };
+
+            let background = |s: &mut Self, ui: &mut egui::Ui| {
+                w::card().show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    w::section_title(ui, ph::TRAY, tr.s_background);
+                    egui::Grid::new("g_bg").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                        ui.label(format!("{}  {}", ph::POWER, tr.s_autostart));
+                        let mut on = s.autostart;
+                        if ui.checkbox(&mut on, "").changed() {
+                            match system::set_autostart(on, s.settings.autostart_hidden) {
+                                Ok(()) => s.autostart = on,
+                                Err(e) => s.toast(format!("{} : {e}", tr.error)),
+                            }
+                        }
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::EYE_SLASH, tr.s_start_hidden));
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(s.autostart, egui::Checkbox::new(&mut s.settings.autostart_hidden, ""));
+                            w::info(ui, tr.tip_start_hidden);
+                        });
+                        ui.end_row();
+
+                        ui.label(format!("{}  {}", ph::X_SQUARE, tr.s_close_tray));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut s.settings.close_to_tray, "");
+                            w::info(ui, tr.tip_close_tray);
+                        });
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    if ui.button(format!("{}  {}", ph::TRAY, tr.s_hide_now)).clicked() {
+                        system::hide_main_window();
+                    }
+                });
+            };
+
+            let data = |s: &mut Self, ui: &mut egui::Ui| {
+                w::card().show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    w::section_title(ui, ph::DATABASE, tr.s_data);
+                    let dir = settings::data_dir();
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{} {}", ph::FOLDER_OPEN, tr.s_open)).clicked() {
+                            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                        }
+                        ui.add(egui::Label::new(RichText::new(dir.display().to_string()).small().color(DIM)).truncate()).on_hover_text(dir.display().to_string());
+                    });
+                    if let Some(e) = &s.db_error {
+                        ui.label(RichText::new(format!("{} {} : {e}", ph::WARNING, tr.error)).color(RED));
+                    }
+                });
+            };
+
+            if wide {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        general(self, ui);
+                        ui.add_space(12.0);
+                        vote(self, ui, &mut test);
+                    });
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        api(self, ui);
+                        ui.add_space(12.0);
+                        identity(self, ui);
+                        ui.add_space(12.0);
+                        background(self, ui);
+                        ui.add_space(12.0);
+                        data(self, ui);
+                    });
+                });
+            } else {
+                general(self, ui);
+                ui.add_space(12.0);
+                api(self, ui);
+                ui.add_space(12.0);
+                vote(self, ui, &mut test);
+                ui.add_space(12.0);
+                identity(self, ui);
+                ui.add_space(12.0);
+                background(self, ui);
+                ui.add_space(12.0);
+                data(self, ui);
+            }
+        });
+
+        if test {
+            self.test_vote(ctx);
+        }
+        if self.settings != before {
+            if self.settings.host != before.host || self.settings.port != before.port {
+                if let Ok(mut t) = self.api_target.lock() {
+                    *t = (self.settings.host.clone(), self.settings.port);
+                }
+                self.api_reconnect.store(true, Ordering::SeqCst);
+            }
+            self.pad_modifier.store(self.settings.modifier.to_u8(), Ordering::Relaxed);
+            if self.settings.autostart_hidden != before.autostart_hidden && self.autostart {
+                let _ = system::set_autostart(true, self.settings.autostart_hidden);
+            }
+            self.settings.save();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Introduction (premier lancement)
+    // ------------------------------------------------------------------
+
+    fn finish_wizard(&mut self, apply_autostart: bool) {
+        let Some(wz) = self.wizard.take() else { return };
+        if apply_autostart {
+            match system::set_autostart(wz.autostart, self.settings.autostart_hidden) {
+                Ok(()) => self.autostart = wz.autostart,
+                Err(e) => {
+                    let msg = format!("{} : {e}", self.tr().error);
+                    self.toast(msg);
+                }
+            }
+        }
+        self.settings.onboarded = true;
+        self.settings.save();
+        self.tab = Tab::Live;
+    }
+
+    fn wizard_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(wz) = &self.wizard else { return };
+        let (mut step, mut autostart) = (wz.step, wz.autostart);
+        let before = self.settings.clone();
+        let mut test = false;
+        let mut finish = None;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                // Colonne centrée, mais contenu aligné à gauche.
+                let layout = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width().min(680.0), 0.0), layout, |ui| {
+                    let tr = self.tr();
+                    // Progression + « Passer ».
+                    ui.horizontal(|ui| {
+                        for i in 0..WIZARD_STEPS {
+                            let (icon, col) = if i == step {
+                                (ph::CIRCLE, RED)
+                            } else if i < step {
+                                (ph::CHECK_CIRCLE, GREEN)
+                            } else {
+                                (ph::CIRCLE, DIM)
+                            };
+                            ui.label(RichText::new(icon).size(16.0).color(col));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if step + 1 < WIZARD_STEPS && ui.add(egui::Button::new(RichText::new(tr.w_skip).color(DIM)).frame(false)).clicked() {
+                                finish = Some(false);
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+
+                    w::card().fill(w::PANEL).inner_margin(egui::Margin::same(22)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(320.0);
+                        match step {
+                            0 => self.wz_welcome(ui),
+                            1 => self.wz_rocket_league(ui),
+                            2 => self.wz_screens(ui),
+                            3 => self.wz_pad(ui, &mut test),
+                            4 => self.wz_background(ui, &mut autostart),
+                            _ => self.wz_done(ui, autostart),
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    let tr = self.tr();
+                    ui.horizontal(|ui| {
+                        let big = |s: String| egui::Button::new(RichText::new(s).size(17.0)).min_size(egui::vec2(130.0, 36.0));
+                        if step > 0 && ui.add(big(format!("{}  {}", ph::ARROW_LEFT, tr.w_back))).clicked() {
+                            step -= 1;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if step + 1 < WIZARD_STEPS {
+                                let b = big(format!("{}  {}", tr.w_next, ph::ARROW_RIGHT)).fill(Color32::from_rgb(150, 45, 55));
+                                if ui.add(b).clicked() {
+                                    step += 1;
+                                }
+                            } else {
+                                let b = big(format!("{}  {}", ph::ROCKET_LAUNCH, tr.w_go)).fill(Color32::from_rgb(40, 110, 65));
+                                if ui.add(b).clicked() {
+                                    finish = Some(true);
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        });
+
+        if let Some(wz) = &mut self.wizard {
+            wz.step = step;
+            wz.autostart = autostart;
+        }
+        if self.settings != before {
+            self.pad_modifier.store(self.settings.modifier.to_u8(), Ordering::Relaxed);
+            self.settings.save();
+        }
+        if test {
+            self.test_vote(ctx);
+        }
+        if let Some(apply) = finish {
+            self.finish_wizard(apply);
+        }
+    }
+
+    fn wz_header(ui: &mut egui::Ui, icon: &str, title: &str, col: Color32) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon).size(30.0).color(col));
+            ui.label(RichText::new(title).strong().size(26.0).color(TEXT));
+        });
+        ui.add_space(14.0);
+    }
+
+    /// Ligne d'état : coche verte ou avertissement orange.
+    fn wz_status(ui: &mut egui::Ui, ok: bool, text: &str) -> egui::Response {
+        let (icon, col) = if ok { (ph::CHECK_CIRCLE, GREEN) } else { (ph::WARNING, ORANGE) };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon).size(20.0).color(col));
+            ui.label(RichText::new(text).size(17.0).color(if ok { TEXT } else { ORANGE }));
+        })
+        .response
+    }
+
+    fn wz_welcome(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(ph::SKULL).size(64.0).color(RED));
+            ui.label(RichText::new(APP_NAME).strong().size(32.0).color(TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{} {}", ph::HAND_WAVING, tr.w_welcome)).size(22.0));
+            ui.label(RichText::new(tr.w_welcome_sub).size(16.0).color(DIM));
+        });
+        ui.add_space(22.0);
+        egui::Grid::new("wz_lang").num_columns(2).spacing([18.0, 14.0]).show(ui, |ui| {
+            ui.label(RichText::new(format!("{}  {}", ph::TRANSLATE, tr.s_lang)).size(17.0));
+            ui.horizontal(|ui| {
+                for (l, name) in [(Lang::Fr, "Français"), (Lang::En, "English")] {
+                    ui.selectable_value(&mut self.settings.lang, l, RichText::new(name).size(17.0));
+                }
+            });
+            ui.end_row();
+            ui.label(RichText::new(format!("{}  {}", ph::TEXT_AA, tr.s_scale)).size(17.0));
+            ui.add(
+                egui::Slider::new(&mut self.settings.ui_scale, 0.8..=1.8)
+                    .step_by(0.05)
+                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+            );
+            ui.end_row();
+        });
+    }
+
+    fn wz_rocket_league(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        Self::wz_header(ui, ph::ROCKET_LAUNCH, "Rocket League", BLUE);
+
+        match &self.detected.install_dir {
+            Some(dir) => {
+                Self::wz_status(ui, true, tr.w_rl_found).on_hover_text(dir.display().to_string());
+            }
+            None => {
+                Self::wz_status(ui, false, tr.s_rl_missing);
+            }
+        }
+        ui.add_space(6.0);
+        match (&self.detected.my_id, &self.detected.my_name) {
+            (Some(id), name) => {
+                let name = name.clone().unwrap_or_else(|| "?".into());
+                ui.horizontal(|ui| {
+                    Self::wz_status(ui, true, &fmt(tr.w_account_fmt, &[("n", &name)]));
+                    w::platform_badge(ui, rl_paths::platform_of(id));
+                });
+            }
+            (None, _) => {
+                Self::wz_status(ui, false, tr.w_account_missing);
+            }
+        }
+        ui.add_space(6.0);
+        let ini = self.ini.clone();
+        match ini.as_ref().and_then(|i| i.packet_rate) {
+            Some(r) if r > 0.0 => {
+                Self::wz_status(ui, true, &format!("{} : {}", tr.s_api, fmt(tr.s_api_on_fmt, &[("n", &r)])));
+            }
+            _ => {
+                Self::wz_status(ui, false, tr.w_api_need);
+                if let Some(ini) = &ini {
+                    ui.add_space(6.0);
+                    let b = egui::Button::new(RichText::new(format!("{}  {}", ph::LIGHTNING, tr.s_enable)).strong().size(17.0))
+                        .fill(Color32::from_rgb(150, 45, 55))
+                        .min_size(egui::vec2(160.0, 34.0));
+                    if ui.add(b).clicked() {
+                        match rl_paths::set_packet_rate(&ini.path, 30) {
+                            Ok(()) => self.toast(format!("{} {}", ph::CHECK_CIRCLE, tr.s_enabled_ok)),
+                            Err(e) => self.toast(format!("{} : {e}", tr.error)),
+                        }
+                        self.ini = self.detected.install_dir.as_deref().and_then(rl_paths::read_stats_ini);
+                    }
+                }
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("{}  {}", ph::INFO, tr.w_restart)).color(DIM));
+        ui.add_space(10.0);
+        if ui.button(format!("{}  {}", ph::ARROWS_CLOCKWISE, tr.s_redetect)).clicked() {
+            self.detected = rl_paths::detect(&self.settings.log_path_override);
+            self.ini = self.detected.install_dir.as_deref().and_then(rl_paths::read_stats_ini);
+        }
+    }
+
+    fn wz_screens(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        Self::wz_header(ui, ph::MONITOR, tr.w_screen_title, BLUE);
+        let choice = |ui: &mut egui::Ui, on: bool, icons: &str, title: &str, sub: &str, rec: bool| -> bool {
+            let frame = egui::Frame::new()
+                .fill(if on { CARD_HI } else { CARD })
+                .stroke(if on { egui::Stroke::new(2.0_f32, RED) } else { egui::Stroke::new(1.0_f32, Color32::from_rgb(60, 62, 78)) })
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14));
+            let r = frame
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icons).size(30.0).color(if on { RED } else { DIM }));
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(title).strong().size(19.0).color(TEXT));
+                                if rec {
+                                    w::badge(ui, &format!("{} {}", ph::STAR, tr.w_recommended), Color32::from_rgb(35, 70, 45), GREEN);
+                                }
+                            });
+                            ui.add(egui::Label::new(RichText::new(sub).color(DIM)).wrap());
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            r.clicked()
+        };
+        let inapp = self.settings.vote_display == VoteDisplay::InApp;
+        let two = format!("{}{}", ph::MONITOR, ph::MONITOR);
+        if choice(ui, inapp, &two, tr.w_two, tr.w_two_sub, true) {
+            self.settings.vote_display = VoteDisplay::InApp;
+        }
+        ui.add_space(8.0);
+        if choice(ui, !inapp, ph::PICTURE_IN_PICTURE, tr.w_one, tr.w_one_sub, false) {
+            self.settings.vote_display = VoteDisplay::Overlay;
+        }
+        ui.add_space(14.0);
+        ui.checkbox(&mut self.settings.vote_popup, RichText::new(format!("{}  {}", ph::BELL, tr.w_vote_q)).size(17.0));
+    }
+
+    fn wz_pad(&mut self, ui: &mut egui::Ui, test: &mut bool) {
+        let tr = self.tr();
+        Self::wz_header(ui, ph::GAME_CONTROLLER, tr.w_pad_title, GREEN);
+        match self.pad_status {
+            Some(k) => {
+                let name = if k == PadKind::PlayStation { "PlayStation" } else { "Xbox" };
+                Self::wz_status(ui, true, &format!("{} : {name}", tr.tip_pad));
+            }
+            None => {
+                Self::wz_status(ui, false, tr.w_pad_none);
+            }
+        }
+        ui.label(RichText::new(tr.s_pads_info).small().color(DIM));
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr.w_pad_hold).size(17.0));
+            egui::ComboBox::from_id_salt("wz_modifier").selected_text(self.settings.modifier.label()).show_ui(ui, |ui| {
+                for m in Modifier::ALL {
+                    ui.selectable_value(&mut self.settings.modifier, m, m.label());
+                }
+            });
+            w::info(ui, tr.tip_hold);
+        });
+        ui.add_space(8.0);
+        // Rappel des boutons, avec les vrais symboles de la manette.
+        let kind = self.pad_status.unwrap_or(self.pad_kind);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for (i, b) in self.settings.modifier.buttons().iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("+").color(DIM));
+                }
+                w::pad_glyph(ui, *b, kind);
+            }
+            if self.settings.modifier != Modifier::None {
+                ui.label(RichText::new("+").color(DIM));
+                ui.add_space(6.0);
+            }
+            w::dpad_glyph(ui);
+            ui.label(RichText::new(tr.h_select).color(DIM));
+            ui.add_space(8.0);
+            w::pad_glyph(ui, Btn::A, kind);
+            ui.label(RichText::new(tr.h_toggle).color(DIM));
+            ui.add_space(8.0);
+            w::pad_glyph(ui, Btn::X, kind);
+            ui.label(RichText::new(tr.h_confirm).color(DIM));
+            ui.add_space(8.0);
+            w::pad_glyph(ui, Btn::B, kind);
+            ui.label(RichText::new(tr.h_nobody).color(DIM));
+        });
+        ui.add_space(18.0);
+        let b = egui::Button::new(RichText::new(format!("{}  {}", ph::PLAY, tr.w_pad_test)).size(17.0)).min_size(egui::vec2(180.0, 34.0));
+        if ui.add(b).clicked() {
+            *test = true;
+        }
+    }
+
+    fn wz_background(&mut self, ui: &mut egui::Ui, autostart: &mut bool) {
+        let tr = self.tr();
+        Self::wz_header(ui, ph::TRAY, tr.s_background, ORANGE);
+        ui.label(RichText::new(tr.w_bg_sub).size(16.0).color(DIM));
+        ui.add_space(16.0);
+        let row = |ui: &mut egui::Ui, value: &mut bool, enabled: bool, icon: &str, label: &str, tip: Option<&str>| {
+            ui.add_enabled(enabled, egui::Checkbox::new(value, RichText::new(format!("{icon}  {label}")).size(18.0)));
+            if let Some(tip) = tip {
+                ui.indent(label, |ui| {
+                    ui.add(egui::Label::new(RichText::new(tip).color(DIM)).wrap());
+                });
+            }
+            ui.add_space(10.0);
+        };
+        row(ui, autostart, true, ph::POWER, tr.s_autostart, None);
+        row(ui, &mut self.settings.autostart_hidden, *autostart, ph::EYE_SLASH, tr.s_start_hidden, Some(tr.tip_start_hidden));
+        row(ui, &mut self.settings.close_to_tray, true, ph::X_SQUARE, tr.s_close_tray, Some(tr.tip_close_tray));
+    }
+
+    fn wz_done(&mut self, ui: &mut egui::Ui, autostart: bool) {
+        let tr = self.tr();
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(ph::CHECK_CIRCLE).size(64.0).color(GREEN));
+            ui.label(RichText::new(tr.w_done_title).strong().size(28.0).color(TEXT));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(tr.w_done_sub).size(16.0).color(DIM)).wrap());
+        });
+        ui.add_space(18.0);
+        let s = &self.settings;
+        let mut lines: Vec<(&str, String)> = vec![];
+        lines.push(if s.vote_display == VoteDisplay::InApp {
+            (ph::APP_WINDOW, tr.w_two.to_string())
+        } else {
+            (ph::PICTURE_IN_PICTURE, tr.w_one.to_string())
+        });
+        lines.push((ph::GAME_CONTROLLER, format!("{} {}", tr.w_pad_hold, s.modifier.label())));
+        if autostart {
+            let mut l = tr.s_autostart.to_string();
+            if s.autostart_hidden {
+                l.push_str(&format!(" · {}", tr.s_start_hidden));
+            }
+            lines.push((ph::POWER, l));
+        }
+        if s.close_to_tray {
+            lines.push((ph::TRAY, tr.w_done_tray.to_string()));
+        }
+        w::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (icon, text) in lines {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon).size(19.0).color(GREEN));
+                    ui.label(RichText::new(text).size(16.0));
+                });
+                ui.add_space(3.0);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Infos
+    // ------------------------------------------------------------------
+
+    fn about_tab(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(ph::SKULL).size(64.0).color(RED));
+                ui.label(RichText::new(APP_NAME).strong().size(34.0).color(TEXT));
+                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(DIM));
+                ui.add_space(8.0);
+                ui.label(RichText::new(tr.about_tagline).size(17.0));
+                ui.add_space(10.0);
+                ui.label(RichText::new(format!("{}  {}", ph::HEART, tr.about_made_by)).strong().size(19.0).color(RED));
+                ui.add_space(22.0);
+                ui.allocate_ui(egui::vec2(ui.available_width().min(560.0), 0.0), |ui| {
+                    w::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (icon, text) in [
+                            (ph::LINK, tr.about_f1),
+                            (ph::IDENTIFICATION_CARD, tr.about_f2),
+                            (ph::GAME_CONTROLLER, tr.about_f3),
+                            (ph::SHIELD_CHECK, tr.about_f4),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icon).size(20.0).color(GREEN));
+                                ui.label(RichText::new(text).size(16.0));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+                ui.add_space(14.0);
+                ui.label(RichText::new(format!("{}  {}", ph::SCALES, tr.about_license)).color(DIM));
+                ui.hyperlink_to(format!("{}  GitHub", ph::GITHUB_LOGO), env!("CARGO_PKG_REPOSITORY"));
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr.about_disclaimer).small().color(DIM));
+            });
+        });
+    }
+}
+
+// ----------------------------------------------------------------------
+// Vote : rendu commun (dans l'app ou en overlay)
+// ----------------------------------------------------------------------
+
+fn apply_vote_input(v: &mut VoteSession, b: Btn) -> Option<VoteAction> {
+    let n = v.entries.len();
+    if n == 0 {
+        return None;
+    }
+    v.deadline = v.deadline.max(Instant::now() + Duration::from_secs(10));
+    match b {
+        Btn::Up => v.cursor = (v.cursor + n - 1) % n,
+        Btn::Down => v.cursor = (v.cursor + 1) % n,
+        Btn::A => v.entries[v.cursor].toxic = !v.entries[v.cursor].toxic,
+        Btn::X => return Some(VoteAction::Confirm),
+        Btn::B => return Some(VoteAction::Nobody),
+        _ => {}
+    }
+    None
+}
+
+fn vote_keys(ctx: &egui::Context, v: &mut VoteSession) -> Option<VoteAction> {
+    let keys = ctx.input(|i| {
+        [
+            (i.key_pressed(egui::Key::ArrowUp), Btn::Up),
+            (i.key_pressed(egui::Key::ArrowDown), Btn::Down),
+            (i.key_pressed(egui::Key::Space), Btn::A),
+            (i.key_pressed(egui::Key::Enter), Btn::X),
+        ]
+    });
+    let mut action = None;
+    for (pressed, b) in keys {
+        if pressed {
+            action = action.or(apply_vote_input(v, b));
+        }
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = Some(VoteAction::Later);
+    }
+    action
+}
+
+/// Renvoie l'action choisie et si l'utilisateur a commencé à déplacer la fenêtre.
+fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier, kind: PadKind) -> (Option<VoteAction>, bool) {
+    let mut action = None;
+    let mut dragged = false;
+    ui.horizontal(|ui| {
+        let title = ui.add(
+            egui::Label::new(RichText::new(format!("{}  {}", ph::SKULL, tr.vote_title)).strong().size(21.0).color(RED))
+                .sense(egui::Sense::click_and_drag()),
+        );
+        if title.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            dragged = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let left = v.deadline.saturating_duration_since(Instant::now()).as_secs();
+            ui.label(RichText::new(format!("{} {left}s", ph::TIMER)).color(DIM));
+        });
+    });
+    ui.add_space(8.0);
+    for (i, e) in v.entries.iter_mut().enumerate() {
+        let selected = i == v.cursor;
+        let frame = egui::Frame::new()
+            .fill(if selected { CARD_HI } else { CARD })
+            .stroke(if selected { egui::Stroke::new(1.5_f32, Color32::from_rgb(120, 124, 160)) } else { egui::Stroke::NONE })
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 6));
+        let resp = frame
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (icon, col, tip) = relation_icon(e.relation, tr);
+                    ui.label(RichText::new(icon).size(19.0).color(col)).on_hover_text(tip);
+                    ui.label(RichText::new(&e.name).strong().size(18.0).color(TEXT));
+                    if e.known_toxic > 0 {
+                        ui.label(RichText::new(format!("{} {}", ph::SKULL, e.known_toxic)).color(RED))
+                            .on_hover_text(fmt(tr.tip_already_fmt, &[("n", &e.known_toxic)]));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (txt, fg, bg) = if e.toxic {
+                            (format!("{} {}", ph::SKULL, tr.vote_toxic), Color32::WHITE, Color32::from_rgb(170, 40, 45))
+                        } else {
+                            (format!("{} {}", ph::CHECK, tr.vote_fine), GREEN, Color32::from_rgb(40, 52, 46))
+                        };
+                        let b = egui::Button::new(RichText::new(txt).strong().size(16.0).color(fg)).fill(bg).min_size(egui::vec2(120.0, 30.0));
+                        if ui.add(b).clicked() {
+                            e.toxic = !e.toxic;
+                            v.cursor = i;
+                        }
+                    });
+                });
+            })
+            .response;
+        if resp.clicked() {
+            v.cursor = i;
+        }
+        ui.add_space(4.0);
+    }
+    ui.add_space(6.0);
+    // Aide manette, en icônes.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if modifier != Modifier::None {
+            for (i, b) in modifier.buttons().iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("+").color(DIM));
+                }
+                w::pad_glyph(ui, *b, kind);
+            }
+            ui.label(RichText::new("+").color(DIM));
+            ui.add_space(6.0);
+        }
+        w::dpad_glyph(ui);
+        ui.label(RichText::new(tr.h_select).color(DIM));
+        ui.add_space(8.0);
+        w::pad_glyph(ui, Btn::A, kind);
+        ui.label(RichText::new(tr.h_toggle).color(DIM));
+        ui.add_space(8.0);
+        w::pad_glyph(ui, Btn::X, kind);
+        ui.label(RichText::new(tr.h_confirm).color(DIM));
+        ui.add_space(8.0);
+        w::pad_glyph(ui, Btn::B, kind);
+        ui.label(RichText::new(tr.h_nobody).color(DIM));
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let big = |s: String| egui::Button::new(RichText::new(s).size(16.0)).min_size(egui::vec2(110.0, 32.0));
+        if ui.add(big(format!("{} {}", ph::CHECK, tr.vote_confirm)).fill(Color32::from_rgb(40, 90, 60))).clicked() {
+            action = Some(VoteAction::Confirm);
+        }
+        if ui.add(big(format!("{} {}", ph::SMILEY, tr.vote_nobody))).clicked() {
+            action = Some(VoteAction::Nobody);
+        }
+        if ui.add(big(format!("{} {}", ph::CLOCK, tr.vote_later))).clicked() {
+            action = Some(VoteAction::Later);
+        }
+    });
+    (action, dragged)
+}
+
+fn result_icon(ui: &mut egui::Ui, tr: &T, won: Option<bool>, abandoned: bool) {
+    match won {
+        Some(true) => ui.label(RichText::new(ph::TROPHY).color(GREEN)).on_hover_text(tr.res_win),
+        Some(false) => ui.label(RichText::new(ph::X_CIRCLE).color(RED)).on_hover_text(tr.res_loss),
+        None => ui.label(RichText::new(ph::MINUS).color(DIM)),
+    };
+    if abandoned {
+        ui.label(RichText::new(ph::SIGN_OUT).color(DIM)).on_hover_text(tr.abandoned);
+    }
+}
+
+/// Toxique / OK / À voter. Renvoie le nouveau vote si changé.
+fn vote_selector(ui: &mut egui::Ui, tr: &T, cur: Option<bool>) -> Option<Option<bool>> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let opts = [
+            (Some(true), format!("{} {}", ph::SKULL, tr.vote_toxic), RED),
+            (Some(false), format!("{} {}", ph::CHECK, tr.vote_fine), GREEN),
+            (None, format!("{} {}", ph::HOURGLASS, tr.vote_pending), ORANGE),
+        ];
+        for (val, label, col) in opts {
+            let on = cur == val;
+            let text = RichText::new(label).color(if on { col } else { DIM });
+            if ui.selectable_label(on, text).clicked() && !on {
+                out = Some(val);
+            }
+        }
+    });
+    out
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frames += 1;
+        // eframe affiche toujours la fenêtre après la 1re image : pour un
+        // démarrage caché (lancement avec Windows), on la cache juste après.
+        if self.start_hidden {
+            if self.frames >= 2 {
+                system::hide_main_window();
+                self.start_hidden = false;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // La croix cache l'app dans la zone de notification.
+        if ctx.input(|i| i.viewport().close_requested()) && self.settings.close_to_tray && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            system::hide_main_window();
+        }
+        if self.settings.lang != self.tray_lang {
+            self.tray_lang = self.settings.lang;
+            if let Some(tray) = &self.tray {
+                let tr = self.tr();
+                tray.set_labels(tr.tray_open, tr.tray_quit);
+            }
+        }
+
+        self.pump(ctx);
+        self.check_vote_timeout();
+
+        // On applique la taille une fois le curseur relâché (sinon le slider « saute »).
+        if (ctx.zoom_factor() - self.settings.ui_scale).abs() > 0.001 && !ctx.input(|i| i.pointer.any_down()) {
+            ctx.set_zoom_factor(self.settings.ui_scale);
+        }
+
+        if self.wizard.is_none() {
+            self.top_bar(ctx);
+        }
+
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(5) {
+                let msg = msg.clone();
+                egui::TopBottomPanel::bottom("toast")
+                    .frame(egui::Frame::new().fill(w::PANEL).inner_margin(egui::Margin::symmetric(14, 8)))
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new(msg).color(GREEN));
+                    });
+            } else {
+                self.toast = None;
+            }
+        }
+
+        let central = egui::Frame::new().fill(w::BG).inner_margin(egui::Margin::same(16));
+        let in_app_vote = self.vote.is_some() && self.settings.vote_display == VoteDisplay::InApp;
+        if in_app_vote {
+            let tr = self.tr();
+            let (modifier, kind) = (self.settings.modifier, self.pad_kind);
+            let mut action = None;
+            if let Some(v) = self.vote.as_mut() {
+                action = vote_keys(ctx, v);
+            }
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.allocate_ui(egui::vec2(ui.available_width().min(680.0), 0.0), |ui| {
+                            w::card().fill(w::PANEL).stroke(egui::Stroke::new(1.5_f32, RED.gamma_multiply(0.6))).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                                if let Some(v) = self.vote.as_mut() {
+                                    let (a, _) = vote_card(ui, v, tr, modifier, kind);
+                                    action = action.or(a);
+                                }
+                            });
+                        });
+                    });
+                });
+            });
+            if let Some(a) = action {
+                self.close_vote(a);
+            }
+        } else if self.wizard.is_some() {
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| self.wizard_tab(ui, ctx));
+        } else {
+            if self.tab == Tab::Players && self.detail.is_some() {
+                self.detail_panel(ctx);
+            }
+            egui::CentralPanel::default().frame(central).show(ctx, |ui| match self.tab {
+                Tab::Live => self.live_tab(ui),
+                Tab::Players => self.players_tab(ui),
+                Tab::Matches => self.matches_tab(ui),
+                Tab::Settings => self.settings_tab(ui, ctx),
+                Tab::About => self.about_tab(ui),
+            });
+        }
+
+        if self.vote.is_some() && self.settings.vote_display == VoteDisplay::Overlay {
+            self.overlay_window(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_millis(if self.vote.is_some() { 250 } else { 500 }));
+    }
+}
