@@ -11,7 +11,7 @@
 
 ![GPL v3](https://img.shields.io/badge/license-GPL%20v3-blue) ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4) ![EAC friendly](https://img.shields.io/badge/EAC-friendly-2ea44f)
 
-<img src="docs/vote.png" width="720" alt="End-of-match vote">
+<img src="docs/en/vote.png" width="720" alt="End-of-match vote">
 
 </div>
 
@@ -32,7 +32,7 @@ RL_Reputation is a small Windows app that runs next to Rocket League. It keeps a
 - 🌍 English and French, adjustable text size.
 - 🔒 Everything stays **on your PC**. Nothing is sent anywhere.
 
-<img src="docs/live.png" width="720" alt="Live scoreboard">
+<img src="docs/en/live.png" width="720" alt="Live scoreboard">
 
 ### Install
 
@@ -43,7 +43,7 @@ RL_Reputation is a small Windows app that runs next to Rocket League. It keeps a
 4. If Rocket League was running, **restart it** so it enables the Stats API.
 5. Play! At the end of each match, the vote appears.
 
-<img src="docs/setup.png" width="600" alt="First launch setup">
+<img src="docs/en/setup.png" width="600" alt="First launch setup">
 
 ### Where does the vote appear?
 
@@ -73,7 +73,7 @@ Holding the button avoids accidental inputs: the game also receives your presses
 - With **Start with Windows**, the app starts hidden and records without bothering you.
 - When a match ends, the window comes back **without stealing focus** from the game, then hides again after the vote.
 
-<img src="docs/players.png" width="720" alt="Players tab">
+<img src="docs/en/players.png" width="720" alt="Players tab">
 
 ### FAQ
 
@@ -128,7 +128,7 @@ RL_Reputation est une petite app Windows qui tourne à côté de Rocket League. 
 - 🌍 Français et anglais, taille du texte réglable.
 - 🔒 Tout reste **sur ton PC**. Rien n'est envoyé nulle part.
 
-<img src="docs/live.png" width="720" alt="Tableau des scores en direct">
+<img src="docs/fr/live.png" width="720" alt="Tableau des scores en direct">
 
 ### Installation
 
@@ -138,6 +138,8 @@ RL_Reputation est une petite app Windows qui tourne à côté de Rocket League. 
 3. Au premier lancement, une **introduction d'1 minute** te guide : langue, détection de Rocket League, Stats API, écrans, manette et arrière-plan.
 4. Si Rocket League était ouvert, **redémarre-le** pour qu'il active la Stats API.
 5. Joue ! À la fin de chaque match, le vote apparaît.
+
+<img src="docs/fr/setup.png" width="600" alt="Introduction au premier lancement">
 
 ### Où s'affiche le vote ?
 
@@ -160,12 +162,16 @@ Maintiens **View / Create** (modifiable dans Réglages), puis :
 Au clavier : ↑↓, Espace, Entrée, Échap.
 Maintenir le bouton évite les fausses manips : le jeu reçoit aussi tes appuis.
 
+<img src="docs/fr/vote.png" width="600" alt="Vote de fin de match">
+
 ### Arrière-plan
 
 - La **croix cache** l'app dans les icônes cachées (à côté de l'horloge). Elle **continue d'enregistrer**.
 - Clique sur l'icône ☠ pour l'ouvrir. **Clic droit → Quitter** pour l'arrêter.
 - Avec **Lancer avec Windows**, l'app démarre cachée et enregistre sans te déranger.
 - À la fin d'un match, la fenêtre réapparaît **sans voler le focus** du jeu, puis se recache après le vote.
+
+<img src="docs/fr/players.png" width="720" alt="Onglet Joueurs">
 
 ### Questions fréquentes
 
