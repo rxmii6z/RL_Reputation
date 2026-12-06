@@ -61,7 +61,7 @@ enum Tab {
 enum SortBy {
     Recent,
     Against,
-    Toxic,
+    Worst,
     Name,
 }
 
@@ -78,9 +78,11 @@ struct VoteEntry {
     name: String,
     relation: Relation,
     team: i64,
-    toxic: bool,
+    /// −1, 0 (par défaut) ou +1.
+    rep: i64,
     score: i64,
-    known_toxic: i64,
+    known_neg: i64,
+    known_pos: i64,
 }
 
 struct VoteSession {
@@ -338,9 +340,10 @@ impl App {
                         name: e.name,
                         relation: e.relation,
                         team: e.team,
-                        toxic: false,
+                        rep: 0,
                         score: e.score,
-                        known_toxic: e.known_toxic,
+                        known_neg: e.known_neg,
+                        known_pos: e.known_pos,
                     })
                     .collect();
                 self.open_vote(req.guid, entries, ctx);
@@ -376,17 +379,18 @@ impl App {
     }
 
     fn test_vote(&mut self, ctx: &egui::Context) {
-        let names = [("Rival_1", 412, Relation::Against, 2), ("Rival_2", 268, Relation::Against, 0), ("Mate", 345, Relation::With, 0)];
+        let names = [("Rival_1", 412, Relation::Against, 2, 0), ("Rival_2", 268, Relation::Against, 0, 0), ("Mate", 345, Relation::With, 0, 1)];
         let entries = names
             .iter()
-            .map(|(n, score, rel, k)| VoteEntry {
+            .map(|(n, score, rel, neg, pos)| VoteEntry {
                 player_id: String::new(),
                 name: n.to_string(),
                 relation: *rel,
                 team: if *rel == Relation::With { 0 } else { 1 },
                 score: *score,
-                toxic: false,
-                known_toxic: *k,
+                rep: 0,
+                known_neg: *neg,
+                known_pos: *pos,
             })
             .collect();
         self.open_vote(String::new(), entries, ctx);
@@ -415,8 +419,8 @@ impl App {
         let Some(db) = &self.db else { return };
         for e in &v.entries {
             let vote = match action {
-                VoteAction::Confirm => Some(e.toxic),
-                VoteAction::Nobody => Some(false),
+                VoteAction::Confirm => Some(e.rep),
+                VoteAction::Nobody => Some(0),
                 VoteAction::Later => continue,
             };
             let _ = db.set_vote(&v.match_guid, &e.player_id, vote);
@@ -627,13 +631,13 @@ impl App {
                 .selected_text(match self.sort {
                     SortBy::Recent => format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, tr.sort_recent),
                     SortBy::Against => format!("{} {}", ph::SWORD, tr.sort_against),
-                    SortBy::Toxic => format!("{} {}", ph::SKULL, tr.sort_toxic),
+                    SortBy::Worst => format!("{} {}", ph::THUMBS_DOWN, tr.sort_worst),
                     SortBy::Name => format!("{} {}", ph::TEXT_AA, tr.sort_name),
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.sort, SortBy::Recent, format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, tr.sort_recent));
                     ui.selectable_value(&mut self.sort, SortBy::Against, format!("{} {}", ph::SWORD, tr.sort_against));
-                    ui.selectable_value(&mut self.sort, SortBy::Toxic, format!("{} {}", ph::SKULL, tr.sort_toxic));
+                    ui.selectable_value(&mut self.sort, SortBy::Worst, format!("{} {}", ph::THUMBS_DOWN, tr.sort_worst));
                     ui.selectable_value(&mut self.sort, SortBy::Name, format!("{} {}", ph::TEXT_AA, tr.sort_name));
                 });
             ui.label(RichText::new(format!("{} {}", ph::USERS, self.players.len())).color(DIM));
@@ -656,7 +660,7 @@ impl App {
         match self.sort {
             SortBy::Recent => list.sort_by_key(|p| std::cmp::Reverse(p.last_seen)),
             SortBy::Against => list.sort_by_key(|p| std::cmp::Reverse((p.against, p.last_seen))),
-            SortBy::Toxic => list.sort_by_key(|p| std::cmp::Reverse((p.toxic, p.last_seen))),
+            SortBy::Worst => list.sort_by_key(|p| std::cmp::Reverse((p.neg - p.pos, p.neg, p.last_seen))),
             SortBy::Name => list.sort_by_key(|p| p.name.to_lowercase()),
         }
         let lang = self.settings.lang;
@@ -681,14 +685,14 @@ impl App {
                         head(ui, ph::HANDSHAKE, tr.tip_with);
                         head(ui, ph::TROPHY, tr.tip_record);
                     }
-                    head(ui, ph::SKULL, tr.tip_toxic_col);
+                    head(ui, ph::THUMBS_UP, tr.tip_rep_col);
                     head(ui, ph::CALENDAR, tr.tip_last);
                     ui.end_row();
 
                     for p in list {
                         ui.horizontal(|ui| {
                             let mut name = RichText::new(&p.name).strong().size(16.0);
-                            if p.toxic > 0 {
+                            if p.neg > p.pos {
                                 name = name.color(RED);
                             }
                             if ui.selectable_label(selected.as_deref() == Some(&p.id), name).clicked() {
@@ -717,11 +721,7 @@ impl App {
                                 ),
                             );
                         }
-                        if p.toxic > 0 {
-                            ui.label(RichText::new(format!("{} {}", ph::SKULL, p.toxic)).strong().color(RED));
-                        } else {
-                            ui.label(RichText::new("—").color(DIM));
-                        }
+                        rep_labels(ui, p.neg, p.pos, 15.0);
                         ui.label(RichText::new(fmt_date(p.last_seen, lang, true)).color(DIM)).on_hover_text(fmt_date(p.last_seen, lang, false));
                         ui.end_row();
                     }
@@ -756,7 +756,7 @@ impl App {
         let lang = self.settings.lang;
         let mut close = false;
         let mut save_notes: Option<(String, String)> = None;
-        let mut vote_change: Option<(String, String, Option<bool>)> = None;
+        let mut vote_change: Option<(String, String, Option<i64>)> = None;
         let Some(d) = &mut self.detail else { return };
         egui::SidePanel::right("detail")
             .default_width(400.0)
@@ -765,7 +765,7 @@ impl App {
             .frame(egui::Frame::new().fill(w::PANEL).inner_margin(egui::Margin::same(14)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&d.stats.name).strong().size(22.0).color(if d.stats.toxic > 0 { RED } else { TEXT }));
+                    ui.label(RichText::new(&d.stats.name).strong().size(22.0).color(if d.stats.neg > d.stats.pos { RED } else { TEXT }));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(RichText::new(ph::X).size(16.0)).clicked() {
                             close = true;
@@ -789,8 +789,11 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("{} {}-{}", ph::TROPHY, s.wins_against, s.losses_against)).size(17.0)).on_hover_text(tr.tip_record);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("{} {}", ph::SKULL, s.toxic)).size(17.0).color(if s.toxic > 0 { RED } else { DIM }))
-                        .on_hover_text(tr.tip_toxic_col);
+                    ui.label(RichText::new(format!("{} {}", ph::THUMBS_DOWN, s.neg)).size(17.0).color(if s.neg > 0 { RED } else { DIM }))
+                        .on_hover_text(tr.tip_rep_col);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{} {}", ph::THUMBS_UP, s.pos)).size(17.0).color(if s.pos > 0 { GREEN } else { DIM }))
+                        .on_hover_text(tr.tip_rep_col);
                 });
                 ui.label(RichText::new(format!("{} {}", ph::CALENDAR, fmt_date(d.stats.first_seen, lang, false))).color(DIM))
                     .on_hover_text(tr.tip_first);
@@ -824,7 +827,7 @@ impl App {
                                     ui.label(RichText::new(format!("« {} »", m.name)).italics().color(DIM));
                                 }
                             });
-                            if let Some(v) = vote_selector(ui, tr, m.toxic) {
+                            if let Some(v) = vote_selector(ui, tr, m.rep) {
                                 vote_change = Some((m.guid.clone(), d.stats.id.clone(), v));
                             }
                         });
@@ -875,12 +878,13 @@ impl App {
             });
             return;
         }
-        let mut vote_change: Option<(String, String, Option<bool>)> = None;
+        let mut vote_change: Option<(String, String, Option<i64>)> = None;
         let mut open_player: Option<String> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for m in &self.matches {
-                let pending = m.players.iter().filter(|p| p.toxic.is_none()).count();
-                let toxic = m.players.iter().filter(|p| p.toxic == Some(true)).count();
+                let pending = m.players.iter().filter(|p| p.rep.is_none()).count();
+                let neg = m.players.iter().filter(|p| p.rep == Some(-1)).count();
+                let pos = m.players.iter().filter(|p| p.rep == Some(1)).count();
                 let (res_icon, res) = match db::won(m.my_team, m.winner_team) {
                     Some(true) => (ph::TROPHY, tr.res_win),
                     Some(false) => (ph::X_CIRCLE, tr.res_loss),
@@ -890,13 +894,16 @@ impl App {
                 if m.abandoned {
                     header.push_str(&format!(" ({})", tr.abandoned));
                 }
-                if toxic > 0 {
-                    header.push_str(&format!("    {} {toxic}", ph::SKULL));
+                if neg > 0 {
+                    header.push_str(&format!("    {} {neg}", ph::THUMBS_DOWN));
+                }
+                if pos > 0 {
+                    header.push_str(&format!("    {} {pos}", ph::THUMBS_UP));
                 }
                 if pending > 0 {
                     header.push_str(&format!("    {} {pending}", ph::HOURGLASS));
                 }
-                let col = if toxic > 0 { RED } else if pending > 0 { ORANGE } else { TEXT };
+                let col = if neg > 0 { RED } else if pending > 0 { ORANGE } else { TEXT };
                 w::card().inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::CollapsingHeader::new(RichText::new(header).color(col))
@@ -911,7 +918,7 @@ impl App {
                                         open_player = Some(p.player_id.clone());
                                     }
                                     ui.label(RichText::new(format!("{} {}  {} {}", ph::STAR, p.score, ph::SOCCER_BALL, p.goals)).color(DIM));
-                                    if let Some(v) = vote_selector(ui, tr, p.toxic) {
+                                    if let Some(v) = vote_selector(ui, tr, p.rep) {
                                         vote_change = Some((m.guid.clone(), p.player_id.clone(), v));
                                     }
                                     ui.end_row();
@@ -1517,11 +1524,11 @@ impl App {
                 ui.label(RichText::new("+").color(DIM));
                 ui.add_space(6.0);
             }
-            w::dpad_glyph(ui);
+            w::dpad_glyph(ui, false);
             ui.label(RichText::new(tr.h_select).color(DIM));
             ui.add_space(8.0);
-            w::pad_glyph(ui, Btn::A, kind);
-            ui.label(RichText::new(tr.h_toggle).color(DIM));
+            w::dpad_glyph(ui, true);
+            ui.label(RichText::new(tr.h_rate).color(DIM));
             ui.add_space(8.0);
             w::pad_glyph(ui, Btn::X, kind);
             ui.label(RichText::new(tr.h_confirm).color(DIM));
@@ -1651,7 +1658,8 @@ fn apply_vote_input(v: &mut VoteSession, b: Btn) -> Option<VoteAction> {
     match b {
         Btn::Up => v.cursor = (v.cursor + n - 1) % n,
         Btn::Down => v.cursor = (v.cursor + 1) % n,
-        Btn::A => v.entries[v.cursor].toxic = !v.entries[v.cursor].toxic,
+        Btn::Left => v.entries[v.cursor].rep = (v.entries[v.cursor].rep - 1).max(-1),
+        Btn::Right => v.entries[v.cursor].rep = (v.entries[v.cursor].rep + 1).min(1),
         Btn::X => return Some(VoteAction::Confirm),
         Btn::B => return Some(VoteAction::Nobody),
         _ => {}
@@ -1664,7 +1672,8 @@ fn vote_keys(ctx: &egui::Context, v: &mut VoteSession) -> Option<VoteAction> {
         [
             (i.key_pressed(egui::Key::ArrowUp), Btn::Up),
             (i.key_pressed(egui::Key::ArrowDown), Btn::Down),
-            (i.key_pressed(egui::Key::Space), Btn::A),
+            (i.key_pressed(egui::Key::ArrowLeft), Btn::Left),
+            (i.key_pressed(egui::Key::ArrowRight), Btn::Right),
             (i.key_pressed(egui::Key::Enter), Btn::X),
         ]
     });
@@ -1742,28 +1751,24 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
         }
         let cy = row.center().y;
         let name_rect = p.text(egui::pos2(row.left() + 20.0, cy), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(18.0), Color32::WHITE);
-        if e.known_toxic > 0 {
-            let r = p.text(
-                egui::pos2(name_rect.right() + 12.0, cy),
-                egui::Align2::LEFT_CENTER,
-                format!("{} {}", ph::SKULL, e.known_toxic),
-                egui::FontId::proportional(15.0),
-                Color32::from_rgb(255, 110, 110),
-            );
-            ui.interact(r, ui.id().with(("known", i)), egui::Sense::hover())
-                .on_hover_text(fmt(tr.tip_already_fmt, &[("n", &e.known_toxic)]));
+        // Tes votes précédents sur ce joueur.
+        let mut x = name_rect.right() + 12.0;
+        let mut known = egui::Rect::NOTHING;
+        for (n, icon, col) in [(e.known_neg, ph::THUMBS_DOWN, Color32::from_rgb(255, 110, 110)), (e.known_pos, ph::THUMBS_UP, Color32::from_rgb(120, 220, 150))] {
+            if n > 0 {
+                let r = p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, format!("{icon} {n}"), egui::FontId::proportional(15.0), col);
+                known = known.union(r);
+                x = r.right() + 10.0;
+            }
+        }
+        if known.is_positive() {
+            ui.interact(known, ui.id().with(("known", i)), egui::Sense::hover())
+                .on_hover_text(fmt(tr.tip_known_fmt, &[("neg", &e.known_neg), ("pos", &e.known_pos)]));
         }
 
-        // Interrupteur Toxique / OK à droite, points de la partie juste avant.
-        let pill = egui::Rect::from_min_size(egui::pos2(row.right() - 20.0 - 112.0, cy - 14.0), egui::vec2(112.0, 28.0));
-        let p = ui.painter();
-        if e.toxic {
-            p.rect_filled(pill, CornerRadius::same(14), Color32::from_rgb(205, 35, 45));
-            p_text(p, pill.center(), format!("{} {}", ph::SKULL, tr.vote_toxic.to_uppercase()), 14.5, Color32::WHITE);
-        } else {
-            p.rect_stroke(pill, CornerRadius::same(14), egui::Stroke::new(1.0_f32, Color32::from_white_alpha(70)), egui::StrokeKind::Inside);
-            p_text(p, pill.center(), tr.vote_fine.to_uppercase(), 14.5, Color32::from_rgb(205, 208, 220));
-        }
+        // Note −1 / 0 / +1 à droite, points de la partie juste avant.
+        let pill = egui::Rect::from_min_size(egui::pos2(row.right() - 20.0 - 138.0, cy - 14.0), egui::vec2(138.0, 28.0));
+        let clicked_rep = rep_switch(ui, pill, e.rep, tr, ui.id().with(("rep", i)));
         let score = p.text(
             egui::pos2(pill.left() - 16.0, cy),
             egui::Align2::RIGHT_CENTER,
@@ -1772,9 +1777,8 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
             Color32::from_rgb(205, 208, 220),
         );
         ui.interact(score, ui.id().with(("score", i)), egui::Sense::hover()).on_hover_text(tr.tip_score);
-        let pill_resp = ui.interact(pill, ui.id().with(("pill", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if pill_resp.clicked() {
-            e.toxic = !e.toxic;
+        if let Some(r) = clicked_rep {
+            e.rep = r;
             v.cursor = i;
         } else if row_resp.clicked() {
             v.cursor = i;
@@ -1799,11 +1803,11 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
             hint(ui, "+");
             ui.add_space(6.0);
         }
-        w::dpad_glyph(ui);
+        w::dpad_glyph(ui, false);
         hint(ui, tr.h_select);
         ui.add_space(8.0);
-        w::pad_glyph(ui, Btn::A, kind);
-        hint(ui, tr.h_toggle);
+        w::dpad_glyph(ui, true);
+        hint(ui, tr.h_rate);
         ui.add_space(8.0);
         w::pad_glyph(ui, Btn::X, kind);
         hint(ui, tr.h_confirm);
@@ -1950,7 +1954,7 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
     let hy = head.bottom() - 6.0;
     let strong_head = egui::FontId::proportional(15.0);
     p.text(egui::pos2(met_c(head), hy), egui::Align2::CENTER_BOTTOM, format!("{} {}", ph::USERS, tr.col_met), strong_head.clone(), Color32::WHITE);
-    p.text(egui::pos2(tox_c(head), hy), egui::Align2::CENTER_BOTTOM, format!("{} {}", ph::SKULL, tr.col_toxic), strong_head, Color32::from_rgb(255, 120, 120));
+    p.text(egui::pos2(tox_c(head), hy), egui::Align2::CENTER_BOTTOM, tr.col_rep, strong_head, Color32::WHITE);
     for (j, &c) in shown.iter().enumerate() {
         p.text(egui::pos2(col_center(head, j), hy), egui::Align2::CENTER_BOTTOM, all[c].0, egui::FontId::proportional(12.0), dim_head);
     }
@@ -1964,7 +1968,7 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
         let pl = &lp.p;
         let (row, _) = ui.allocate_exact_size(egui::vec2(width, 54.0), egui::Sense::hover());
         let stats = lp.stats.as_ref().filter(|s| s.matches > 0 && !lp.is_me);
-        let toxic = stats.map(|s| s.toxic).unwrap_or(0);
+        let (neg, pos) = stats.map(|s| (s.neg, s.pos)).unwrap_or((0, 0));
         let p = ui.painter();
         let quad = |r: egui::Rect, skew: f32| {
             vec![
@@ -1978,11 +1982,15 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
         // Bloc réputation : bande sombre qui le détache du reste.
         let rep = egui::Rect::from_min_max(egui::pos2(rep_x0(row), row.top()), egui::pos2(rep_x0(row) + rep_w * 2.0, row.bottom()));
         p.add(egui::Shape::convex_polygon(quad(rep, 8.0), Color32::from_black_alpha(110), egui::Stroke::NONE));
-        if toxic > 0 {
-            // Joueur déjà signalé : liseré rouge bien visible.
+        if neg > pos {
+            // Mauvaise réputation : liseré rouge bien visible.
             let stripe = egui::Rect::from_min_size(row.min, egui::vec2(16.0, row.height()));
             p.add(egui::Shape::convex_polygon(quad(stripe, 10.0), Color32::from_rgb(225, 40, 50), egui::Stroke::NONE));
             p.add(egui::Shape::closed_line(quad(row, 10.0), egui::Stroke::new(2.0_f32, Color32::from_rgb(235, 60, 65))));
+        } else if pos > neg {
+            // Bonne réputation : liseré vert, plus discret.
+            let stripe = egui::Rect::from_min_size(row.min, egui::vec2(16.0, row.height()));
+            p.add(egui::Shape::convex_polygon(quad(stripe, 10.0), Color32::from_rgb(45, 170, 90), egui::Stroke::NONE));
         } else if lp.is_me {
             p.add(egui::Shape::closed_line(quad(row, 10.0), egui::Stroke::new(1.5_f32, Color32::from_white_alpha(200))));
         }
@@ -2009,19 +2017,27 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
                 p.text(pill.center(), egui::Align2::CENTER_CENTER, tr.new_player.to_uppercase(), egui::FontId::proportional(14.0), Color32::from_rgb(40, 30, 10));
             }
         }
-        // TOXIQUE : pastille rouge si déjà signalé.
-        if toxic > 0 {
+        // RÉPUTATION : pastille rouge (plus de −1), verte (plus de +1) ou grise (égalité).
+        if neg + pos > 0 {
             let pill = egui::Rect::from_center_size(egui::pos2(tox_c(row), cy), egui::vec2(rep_w - 18.0, 32.0));
-            p.rect_filled(pill, CornerRadius::same(16), Color32::from_rgb(215, 35, 45));
-            p.text(pill.center(), egui::Align2::CENTER_CENTER, format!("{} {}", ph::SKULL, toxic), egui::FontId::proportional(21.0), Color32::WHITE);
-        } else if stats.is_some() {
-            p.text(egui::pos2(tox_c(row), cy), egui::Align2::CENTER_CENTER, format!("{} 0", ph::CHECK), egui::FontId::proportional(18.0), Color32::from_rgb(150, 230, 170));
+            let fill = match neg.cmp(&pos) {
+                std::cmp::Ordering::Greater => Color32::from_rgb(215, 35, 45),
+                std::cmp::Ordering::Less => Color32::from_rgb(35, 150, 80),
+                std::cmp::Ordering::Equal => Color32::from_rgb(80, 84, 100),
+            };
+            p.rect_filled(pill, CornerRadius::same(16), fill);
+            let (text, size) = match (neg, pos) {
+                (n, 0) => (format!("{} {n}", ph::THUMBS_DOWN), 21.0),
+                (0, n) => (format!("{} {n}", ph::THUMBS_UP), 21.0),
+                (n, m) => (format!("{} {n}  {} {m}", ph::THUMBS_DOWN, ph::THUMBS_UP), 15.0),
+            };
+            p.text(pill.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), Color32::WHITE);
         } else {
             p.text(egui::pos2(tox_c(row), cy), egui::Align2::CENTER_CENTER, "—", egui::FontId::proportional(18.0), Color32::from_white_alpha(120));
         }
         if let Some(s) = stats {
-            let tip = if toxic > 0 {
-                fmt(tr.tip_toxic_of_fmt, &[("n", &toxic), ("m", &s.matches)])
+            let tip = if neg + pos > 0 {
+                fmt(tr.tip_rep_fmt, &[("neg", &neg), ("pos", &pos), ("m", &s.matches)])
             } else {
                 fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)])
             };
@@ -2075,23 +2091,76 @@ fn result_icon(ui: &mut egui::Ui, tr: &T, won: Option<bool>, abandoned: bool) {
     }
 }
 
-/// Toxique / OK / À voter. Renvoie le nouveau vote si changé.
-fn vote_selector(ui: &mut egui::Ui, tr: &T, cur: Option<bool>) -> Option<Option<bool>> {
+/// −1 / Neutre / +1 / À voter. Renvoie le nouveau vote si changé.
+fn vote_selector(ui: &mut egui::Ui, tr: &T, cur: Option<i64>) -> Option<Option<i64>> {
     let mut out = None;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        // Chaque choix a sa couleur quand il est actif : rouge, gris, vert, orange.
         let opts = [
-            (Some(true), format!("{} {}", ph::SKULL, tr.vote_toxic), RED),
-            (Some(false), format!("{} {}", ph::CHECK, tr.vote_fine), GREEN),
-            (None, format!("{} {}", ph::HOURGLASS, tr.vote_pending), ORANGE),
+            (Some(-1), ph::THUMBS_DOWN.to_string(), tr.vote_neg, Color32::from_rgb(205, 35, 45)),
+            (Some(0), ph::MINUS.to_string(), tr.vote_neutral, Color32::from_rgb(78, 82, 98)),
+            (Some(1), ph::THUMBS_UP.to_string(), tr.vote_pos, Color32::from_rgb(35, 140, 75)),
+            (None, format!("{} {}", ph::HOURGLASS, tr.vote_pending), tr.vote_pending, Color32::from_rgb(170, 105, 20)),
         ];
-        for (val, label, col) in opts {
+        for (val, label, tip, fill) in opts {
             let on = cur == val;
-            let text = RichText::new(label).color(if on { col } else { DIM });
-            if ui.selectable_label(on, text).clicked() && !on {
+            let text = RichText::new(label).color(if on { Color32::WHITE } else { DIM });
+            let b = egui::Button::new(text).fill(if on { fill } else { Color32::TRANSPARENT }).stroke(egui::Stroke::NONE).min_size(egui::vec2(34.0, 0.0));
+            if ui.add(b).on_hover_text(tip).clicked() && !on {
                 out = Some(val);
             }
         }
     });
+    out
+}
+
+/// Votes négatifs et positifs, ou « — » s'il n'y en a pas.
+fn rep_labels(ui: &mut egui::Ui, neg: i64, pos: i64, size: f32) {
+    ui.horizontal(|ui| {
+        if neg + pos == 0 {
+            ui.label(RichText::new("—").color(DIM));
+            return;
+        }
+        if neg > 0 {
+            ui.label(RichText::new(format!("{} {neg}", ph::THUMBS_DOWN)).strong().size(size).color(RED));
+        }
+        if pos > 0 {
+            ui.label(RichText::new(format!("{} {pos}", ph::THUMBS_UP)).strong().size(size).color(GREEN));
+        }
+    });
+}
+
+/// Interrupteur à trois cases (−1 / 0 / +1) dessiné dans `rect`.
+/// Renvoie la valeur cliquée, s'il y en a une.
+fn rep_switch(ui: &egui::Ui, rect: egui::Rect, cur: i64, tr: &T, id: egui::Id) -> Option<i64> {
+    let opts = [
+        (-1, ph::THUMBS_DOWN, tr.vote_neg, Color32::from_rgb(205, 35, 45)),
+        (0, ph::MINUS, tr.vote_neutral, Color32::from_rgb(78, 82, 98)),
+        (1, ph::THUMBS_UP, tr.vote_pos, Color32::from_rgb(35, 140, 75)),
+    ];
+    let seg_w = rect.width() / 3.0;
+    let mut out = None;
+    ui.painter().rect_stroke(rect, CornerRadius::same(14), egui::Stroke::new(1.0_f32, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
+    for (k, (val, icon, tip, fill)) in opts.into_iter().enumerate() {
+        let seg = egui::Rect::from_min_size(egui::pos2(rect.left() + seg_w * k as f32, rect.top()), egui::vec2(seg_w, rect.height()));
+        let resp = ui.interact(seg, id.with(k), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        let on = cur == val;
+        if on {
+            let r = CornerRadius {
+                nw: if k == 0 { 14 } else { 0 },
+                sw: if k == 0 { 14 } else { 0 },
+                ne: if k == 2 { 14 } else { 0 },
+                se: if k == 2 { 14 } else { 0 },
+            };
+            ui.painter().rect_filled(seg, r, fill);
+        }
+        let col = if on { Color32::WHITE } else if resp.hovered() { Color32::from_rgb(220, 222, 232) } else { Color32::from_white_alpha(110) };
+        p_text(ui.painter(), seg.center(), icon.to_string(), 17.0, col);
+        if resp.clicked() {
+            out = Some(val);
+        }
+    }
     out
 }
 

@@ -40,7 +40,9 @@ pub struct VoteEntryData {
     /// Points de la partie : seulement affichés pour reconnaître les joueurs
     /// (pseudos anonymisés), comme sur le tableau des scores.
     pub score: i64,
-    pub known_toxic: i64,
+    /// Tes votes précédents sur ce joueur : négatifs et positifs.
+    pub known_neg: i64,
+    pub known_pos: i64,
 }
 
 pub struct VoteRequest {
@@ -304,7 +306,8 @@ impl Core {
                 relation: p.relation,
                 team: p.team,
                 score: p.score,
-                known_toxic: self.stats.get(&p.id).map(|s| s.toxic).unwrap_or(0),
+                known_neg: self.stats.get(&p.id).map(|s| s.neg).unwrap_or(0),
+                known_pos: self.stats.get(&p.id).map(|s| s.pos).unwrap_or(0),
             })
             .collect();
         // Même ordre que le tableau des scores : par équipe, meilleur score en haut.

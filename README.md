@@ -4,8 +4,8 @@
 
 # RL_Reputation
 
-**Remember every Rocket League player you meet, and who was toxic.**
-**Garde en mémoire chaque joueur croisé sur Rocket League, et qui a été toxique.**
+**Remember every Rocket League player you meet, and rate them: 👍 or 👎.**
+**Garde en mémoire chaque joueur croisé sur Rocket League, et note-les : 👍 ou 👎.**
 
 [🇬🇧 English](#-english) · [🇫🇷 Français](#-français) · [⬇️ Download / Télécharger](https://github.com/rxmii6z/RL_Reputation/releases)
 
@@ -19,14 +19,14 @@
 
 ## 🇬🇧 English
 
-RL_Reputation is a small Windows app that runs next to Rocket League. It keeps a history of every player you play with or against, and at the end of each match it asks you, **with your controller**, if anyone was toxic. Next time you meet them, you'll know.
+RL_Reputation is a small Windows app that runs next to Rocket League. It keeps a history of every player you play with or against, and at the end of each match it asks you to rate each player **with your controller**: 👍, neutral or 👎. Next time you meet them, you'll know.
 
 ### Features
 
 - 👥 **Permanent player ID**: players are tracked by their platform ID (Epic, Steam, PlayStation, Xbox, Switch). Changing their name doesn't hide them, and you can see their old names.
 - ⚔️ Number of matches **against** and 🤝 **with** each player, plus 🏆 your win-loss record against them.
-- ☠️ **End-of-match vote** with your controller: who was toxic?
-- 📡 **Live** tab: a scoreboard like the game's, showing for each player **how many times you've met them** and **how many times they were toxic**.
+- 👍 **End-of-match rating** with your controller: +1, neutral or −1 for each player.
+- 📡 **Live** tab: a scoreboard like the game's, showing for each player **how many times you've met them** and **their reputation** (your 👍 and 👎).
 - 🎮 **Xbox, PS5 and PS4** controllers (USB or Bluetooth).
 - 🫥 Runs **in the background** (hidden tray icons) and can **start with Windows**.
 - 🌍 English and French, adjustable text size.
@@ -59,11 +59,11 @@ Hold **View / Create** (can be changed in Settings), then:
 | Xbox | PlayStation | Action |
 |---|---|---|
 | D-pad ↑↓ | D-pad ↑↓ | select a player |
-| A | ✕ | toxic yes / no |
+| D-pad ←→ | D-pad ←→ | rate: −1 / neutral / +1 |
 | X | □ | confirm |
-| B | ○ | nobody was toxic |
+| B | ○ | all neutral |
 
-Keyboard: ↑↓, Space, Enter, Esc.
+Keyboard: ↑↓ to select, ←→ to rate, Enter to confirm, Esc to vote later.
 Holding the button avoids accidental inputs: the game also receives your presses.
 
 ### Background mode
@@ -115,14 +115,14 @@ cargo run --release --example mock_rl -- --port 49200 --matches 3
 
 ## 🇫🇷 Français
 
-RL_Reputation est une petite app Windows qui tourne à côté de Rocket League. Elle garde l'historique de tous les joueurs avec qui et contre qui tu joues, et à la fin de chaque match elle te demande **à la manette** si quelqu'un a été toxique. La prochaine fois que tu le croises, tu le sais.
+RL_Reputation est une petite app Windows qui tourne à côté de Rocket League. Elle garde l'historique de tous les joueurs avec qui et contre qui tu joues, et à la fin de chaque match elle te demande **à la manette** de noter chaque joueur : 👍, neutre ou 👎. La prochaine fois que tu le croises, tu le sais.
 
 ### Fonctions
 
 - 👥 **ID permanent** : chaque joueur est suivi par son ID de plateforme (Epic, Steam, PlayStation, Xbox, Switch). Changer de pseudo ne le cache pas, et tu vois ses anciens pseudos.
 - ⚔️ Nombre de matchs **contre** et 🤝 **avec** chaque joueur, et 🏆 ton bilan victoires-défaites contre lui.
-- ☠️ **Vote de fin de match** à la manette : qui a été toxique ?
-- 📡 Onglet **Direct** : un tableau des scores comme dans le jeu, avec pour chaque joueur **combien de fois tu l'as croisé** et **combien de fois il a été toxique**.
+- 👍 **Note de fin de match** à la manette : +1, neutre ou −1 pour chaque joueur.
+- 📡 Onglet **Direct** : un tableau des scores comme dans le jeu, avec pour chaque joueur **combien de fois tu l'as croisé** et **sa réputation** (tes 👍 et 👎).
 - 🎮 Manettes **Xbox, PS5 et PS4** (USB ou Bluetooth).
 - 🫥 Tourne **en arrière-plan** (icônes cachées) et peut **se lancer avec Windows**.
 - 🌍 Français et anglais, taille du texte réglable.
@@ -155,11 +155,11 @@ Maintiens **View / Create** (modifiable dans Réglages), puis :
 | Xbox | PlayStation | Action |
 |---|---|---|
 | Croix ↑↓ | Croix ↑↓ | choisir un joueur |
-| A | ✕ | toxique oui / non |
+| Croix ←→ | Croix ←→ | noter : −1 / neutre / +1 |
 | X | □ | valider |
-| B | ○ | personne n'a été toxique |
+| B | ○ | tout neutre |
 
-Au clavier : ↑↓, Espace, Entrée, Échap.
+Au clavier : ↑↓ pour choisir, ←→ pour noter, Entrée pour valider, Échap pour voter plus tard.
 Maintenir le bouton évite les fausses manips : le jeu reçoit aussi tes appuis.
 
 <img src="docs/fr/vote.png" width="600" alt="Vote de fin de match">

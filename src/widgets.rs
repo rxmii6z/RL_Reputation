@@ -52,14 +52,25 @@ fn glyph_size(ui: &egui::Ui) -> f32 {
 }
 
 /// Croix directionnelle avec haut/bas en surbrillance.
-pub fn dpad_glyph(ui: &mut egui::Ui) -> Response {
+/// Croix directionnelle, avec l'axe utilisé en clair (vertical ↑↓ ou horizontal ←→).
+pub fn dpad_glyph(ui: &mut egui::Ui, horizontal: bool) -> Response {
     let s = glyph_size(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(s), Sense::hover());
     let p = ui.painter();
     let c = rect.center();
     let w = s * 0.34;
-    p.rect_filled(Rect::from_center_size(c, Vec2::new(s, w)), CornerRadius::same(2), Color32::from_rgb(115, 118, 135));
-    p.rect_filled(Rect::from_center_size(c, Vec2::new(w, s)), CornerRadius::same(2), TEXT);
+    let dim = Color32::from_rgb(115, 118, 135);
+    let (h_col, v_col) = if horizontal { (TEXT, dim) } else { (dim, TEXT) };
+    // L'axe en clair est dessiné en dernier, par-dessus l'autre.
+    let h = Rect::from_center_size(c, Vec2::new(s, w));
+    let v = Rect::from_center_size(c, Vec2::new(w, s));
+    if horizontal {
+        p.rect_filled(v, CornerRadius::same(2), v_col);
+        p.rect_filled(h, CornerRadius::same(2), h_col);
+    } else {
+        p.rect_filled(h, CornerRadius::same(2), h_col);
+        p.rect_filled(v, CornerRadius::same(2), v_col);
+    }
     resp
 }
 

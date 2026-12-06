@@ -1,5 +1,5 @@
 //! Stockage SQLite : joueurs (par ID de plateforme), historique des pseudos,
-//! matchs et votes de toxicité.
+//! matchs et votes de réputation (−1 / 0 / +1).
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
@@ -39,7 +39,9 @@ pub struct PlayerStats {
     pub against: i64,
     pub with: i64,
     pub matches: i64,
-    pub toxic: i64,
+    /// Votes négatifs (−1) et positifs (+1) donnés à ce joueur.
+    pub neg: i64,
+    pub pos: i64,
     pub wins_against: i64,
     pub losses_against: i64,
     pub names_count: i64,
@@ -73,7 +75,8 @@ pub struct MatchPlayerRow {
     pub name: String,
     pub team: i64,
     pub relation: Relation,
-    pub toxic: Option<bool>,
+    /// −1, 0 ou +1 ; None = pas encore voté.
+    pub rep: Option<i64>,
     pub score: i64,
     pub goals: i64,
 }
@@ -109,7 +112,7 @@ pub struct PlayerMatchRow {
     pub ended_at: i64,
     pub arena: String,
     pub relation: Relation,
-    pub toxic: Option<bool>,
+    pub rep: Option<i64>,
     pub name: String,
     pub won: Option<bool>,
     pub abandoned: bool,
@@ -156,7 +159,7 @@ CREATE TABLE IF NOT EXISTS match_players(
     assists     INTEGER NOT NULL DEFAULT 0,
     saves       INTEGER NOT NULL DEFAULT 0,
     shots       INTEGER NOT NULL DEFAULT 0,
-    toxic       INTEGER,
+    rep         INTEGER,
     PRIMARY KEY(match_guid, player_id)
 );
 CREATE INDEX IF NOT EXISTS idx_mp_player ON match_players(player_id);
@@ -168,7 +171,8 @@ SELECT p.id, p.name, p.platform, p.first_seen, p.last_seen, p.notes,
   COALESCE(SUM(mp.relation = 'against'), 0),
   COALESCE(SUM(mp.relation = 'with'), 0),
   COUNT(mp.player_id),
-  COALESCE(SUM(mp.toxic = 1), 0),
+  COALESCE(SUM(mp.rep = -1), 0),
+  COALESCE(SUM(mp.rep = 1), 0),
   COALESCE(SUM(mp.relation = 'against' AND m.my_team IS NOT NULL AND m.winner_team >= 0 AND m.my_team = m.winner_team), 0),
   COALESCE(SUM(mp.relation = 'against' AND m.my_team IS NOT NULL AND m.winner_team >= 0 AND m.my_team <> m.winner_team), 0),
   (SELECT COUNT(*) FROM player_names n WHERE n.player_id = p.id)
@@ -188,15 +192,30 @@ fn map_stats(r: &Row) -> rusqlite::Result<PlayerStats> {
         against: r.get(6)?,
         with: r.get(7)?,
         matches: r.get(8)?,
-        toxic: r.get(9)?,
-        wins_against: r.get(10)?,
-        losses_against: r.get(11)?,
-        names_count: r.get(12)?,
+        neg: r.get(9)?,
+        pos: r.get(10)?,
+        wins_against: r.get(11)?,
+        losses_against: r.get(12)?,
+        names_count: r.get(13)?,
     })
 }
 
-fn to_bool(v: Option<i64>) -> Option<bool> {
-    v.map(|x| x != 0)
+/// Les bases d'avant la v1.1 n'ont que `toxic` (1 = toxique, 0 = OK) :
+/// on ajoute `rep` et on reprend les anciens votes (toxique → −1, OK → 0).
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('match_players')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|c| c == "rep") {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE match_players ADD COLUMN rep INTEGER;
+             UPDATE match_players SET rep = CASE toxic WHEN 1 THEN -1 WHEN 0 THEN 0 END;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
 }
 
 impl Db {
@@ -205,6 +224,7 @@ impl Db {
         // Deux connexions (enregistreur + interface) : on attend au lieu d'échouer.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Db { conn })
     }
 
@@ -238,7 +258,7 @@ impl Db {
                 params![p.id, p.name, m.ended_at],
             )?;
             tx.execute(
-                "INSERT OR REPLACE INTO match_players(match_guid, player_id, name, team, relation, score, goals, assists, saves, shots, toxic)
+                "INSERT OR REPLACE INTO match_players(match_guid, player_id, name, team, relation, score, goals, assists, saves, shots, rep)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL)",
                 params![m.guid, p.id, p.name, p.team, p.relation.as_str(), p.score, p.goals, p.assists, p.saves, p.shots],
             )?;
@@ -247,10 +267,11 @@ impl Db {
         Ok(true)
     }
 
-    pub fn set_vote(&self, match_guid: &str, player_id: &str, toxic: Option<bool>) -> rusqlite::Result<()> {
+    /// `rep` : −1, 0 ou +1 ; None remet le vote « à faire ».
+    pub fn set_vote(&self, match_guid: &str, player_id: &str, rep: Option<i64>) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE match_players SET toxic = ?3 WHERE match_guid = ?1 AND player_id = ?2",
-            params![match_guid, player_id, toxic.map(|b| b as i64)],
+            "UPDATE match_players SET rep = ?3 WHERE match_guid = ?1 AND player_id = ?2",
+            params![match_guid, player_id, rep.map(|v| v.clamp(-1, 1))],
         )?;
         Ok(())
     }
@@ -283,7 +304,7 @@ impl Db {
 
     pub fn player_matches(&self, id: &str) -> rusqlite::Result<Vec<PlayerMatchRow>> {
         let mut st = self.conn.prepare(
-            "SELECT m.guid, m.ended_at, m.arena, mp.relation, mp.toxic, mp.name, m.my_team, m.winner_team, m.abandoned
+            "SELECT m.guid, m.ended_at, m.arena, mp.relation, mp.rep, mp.name, m.my_team, m.winner_team, m.abandoned
              FROM match_players mp JOIN matches m ON m.guid = mp.match_guid
              WHERE mp.player_id = ?1 ORDER BY m.ended_at DESC",
         )?;
@@ -293,7 +314,7 @@ impl Db {
                 ended_at: r.get(1)?,
                 arena: r.get(2)?,
                 relation: Relation::parse(&r.get::<_, String>(3)?),
-                toxic: to_bool(r.get(4)?),
+                rep: r.get(4)?,
                 name: r.get(5)?,
                 won: won(r.get(6)?, r.get(7)?),
                 abandoned: r.get::<_, i64>(8)? != 0,
@@ -304,7 +325,7 @@ impl Db {
 
     pub fn matches(&self, limit: usize, only_pending: bool) -> rusqlite::Result<Vec<MatchRow>> {
         let filter = if only_pending {
-            "WHERE EXISTS (SELECT 1 FROM match_players x WHERE x.match_guid = m.guid AND x.toxic IS NULL)"
+            "WHERE EXISTS (SELECT 1 FROM match_players x WHERE x.match_guid = m.guid AND x.rep IS NULL)"
         } else {
             ""
         };
@@ -325,7 +346,7 @@ impl Db {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut pst = self.conn.prepare(
-            "SELECT player_id, name, team, relation, toxic, score, goals FROM match_players
+            "SELECT player_id, name, team, relation, rep, score, goals FROM match_players
              WHERE match_guid = ?1 ORDER BY (relation = 'against') DESC, team, score DESC",
         )?;
         for m in &mut out {
@@ -336,7 +357,7 @@ impl Db {
                         name: r.get(1)?,
                         team: r.get(2)?,
                         relation: Relation::parse(&r.get::<_, String>(3)?),
-                        toxic: to_bool(r.get(4)?),
+                        rep: r.get(4)?,
                         score: r.get(5)?,
                         goals: r.get(6)?,
                     })
@@ -348,7 +369,7 @@ impl Db {
 
     pub fn pending_votes(&self) -> i64 {
         self.conn
-            .query_row("SELECT COUNT(*) FROM match_players WHERE toxic IS NULL", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM match_players WHERE rep IS NULL", [], |r| r.get(0))
             .unwrap_or(0)
     }
 }
@@ -370,7 +391,7 @@ mod tests {
         };
         assert!(db.insert_match(&m1).unwrap());
         assert!(!db.insert_match(&m1).unwrap(), "doublon ignoré");
-        db.set_vote("G1", "Epic|x|0", Some(true)).unwrap();
+        db.set_vote("G1", "Epic|x|0", Some(-1)).unwrap();
 
         let m2 = NewMatch {
             guid: "G2".into(), ended_at: 200, arena: "Park_P".into(), my_team: Some(1), winner_team: Some(0), abandoned: false,
@@ -381,12 +402,36 @@ mod tests {
         let s = db.stats("Epic|x|0").unwrap().unwrap();
         assert_eq!(s.name, "NouveauPseudo");
         assert_eq!(s.against, 2);
-        assert_eq!(s.toxic, 1);
+        assert_eq!(s.neg, 1);
+        assert_eq!(s.pos, 0);
         assert_eq!(s.wins_against, 1);
         assert_eq!(s.losses_against, 1);
         assert_eq!(s.names_count, 2);
         assert_eq!(db.pending_votes(), 2);
         assert_eq!(db.matches(10, true).unwrap().len(), 2);
         assert_eq!(db.all_stats().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn migrates_old_toxic_votes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE match_players(match_guid TEXT, player_id TEXT, name TEXT, team INTEGER, relation TEXT,
+               score INTEGER, goals INTEGER, assists INTEGER, saves INTEGER, shots INTEGER, toxic INTEGER);
+             INSERT INTO match_players VALUES ('G','a','A',0,'against',0,0,0,0,0,1),
+                                              ('G','b','B',0,'against',0,0,0,0,0,0),
+                                              ('G','c','C',0,'against',0,0,0,0,0,NULL);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap(); // sans effet la 2e fois
+        let reps: Vec<Option<i64>> = conn
+            .prepare("SELECT rep FROM match_players ORDER BY player_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(reps, vec![Some(-1), Some(0), None]);
     }
 }
