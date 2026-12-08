@@ -35,6 +35,8 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     ctx.style_mut(|style| {
+        // Comme sur le site : le texte de l'interface ne se surligne pas (les champs de saisie, si).
+        style.interaction.selectable_labels = false;
         style.text_styles = [
             (TextStyle::Heading, FontId::new(24.0, FontFamily::Proportional)),
             (TextStyle::Body, FontId::new(15.5, FontFamily::Proportional)),

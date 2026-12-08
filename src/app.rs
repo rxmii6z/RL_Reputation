@@ -7,7 +7,7 @@ use crate::rl_paths::{self, Detected, StatsIni};
 use crate::settings::{self, Settings, TimeoutAction, VoteDisplay, APP_NAME};
 use crate::stats_api::{self, ApiPlayer};
 use crate::system;
-use crate::widgets::{self as w, BLUE, CARD, CARD_HI, DIM, GREEN, ORANGE, RED, TEXT};
+use crate::widgets::{self as w, Tip, BLUE, CARD, CARD_HI, DIM, GREEN, ORANGE, RED, TEXT};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use egui_phosphor::regular as ph;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -591,7 +591,7 @@ impl App {
                         let text = if narrow { icon.to_string() } else { format!("{icon}  {label}") };
                         let r = ui.selectable_value(&mut self.tab, tab, RichText::new(text).size(16.0));
                         if narrow {
-                            r.on_hover_text(label);
+                            r.tip(label);
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -600,14 +600,14 @@ impl App {
                             Some(PadKind::Xbox) => (format!("{} Xbox", ph::GAME_CONTROLLER), GREEN, tr.tip_pad),
                             None => (ph::GAME_CONTROLLER.to_string(), DIM, tr.tip_pad_none),
                         };
-                        ui.label(RichText::new(txt).size(17.0).color(col)).on_hover_text(tip);
+                        ui.label(RichText::new(txt).size(17.0).color(col)).tip(tip);
                         ui.add_space(6.0);
                         let (icon, col, tip) = if self.api_connected {
                             (ph::LINK, GREEN, tr.tip_api_on)
                         } else {
                             (ph::LINK_BREAK, ORANGE, tr.tip_api_off)
                         };
-                        ui.label(RichText::new(icon).size(19.0).color(col)).on_hover_text(tip);
+                        ui.label(RichText::new(icon).size(19.0).color(col)).tip(tip);
                         ui.add_space(8.0);
                         if self.online_badge(ui, narrow, roomy) {
                             self.tab = Tab::Settings;
@@ -616,7 +616,7 @@ impl App {
                             ui.add_space(6.0);
                             let r = ui
                                 .add(egui::Button::new(RichText::new(format!("{} {}", ph::HOURGLASS, self.pending)).color(ORANGE)).frame(false))
-                                .on_hover_text(tr.tip_pending);
+                                .tip(tr.tip_pending);
                             if r.clicked() {
                                 self.tab = Tab::Matches;
                                 self.only_pending = true;
@@ -634,7 +634,7 @@ impl App {
         let tr = self.tr();
         if !self.settings.share {
             let b = egui::Button::new(RichText::new(ph::GLOBE_X).size(18.0).color(DIM)).frame(false);
-            return ui.add(b).on_hover_text(tr.tip_share_off).clicked();
+            return ui.add(b).tip(tr.tip_share_off).clicked();
         }
         let (status, online) = {
             let n = self.net.lock().unwrap();
@@ -655,10 +655,10 @@ impl App {
         };
         // De droite à gauche : le texte, puis le point à sa gauche.
         let col = if dot == GREEN { TEXT } else { DIM };
-        let r = ui.add(egui::Button::new(RichText::new(text).size(14.5).color(col)).frame(false)).on_hover_text(&tip);
+        let r = ui.add(egui::Button::new(RichText::new(text).size(14.5).color(col)).frame(false)).tip(&tip);
         let (rect, dot_r) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::click());
         ui.painter().circle_filled(rect.center(), 4.5, dot);
-        r.clicked() || dot_r.on_hover_text(tip).clicked()
+        r.clicked() || dot_r.tip(tip).clicked()
     }
 
     // ------------------------------------------------------------------
@@ -670,7 +670,7 @@ impl App {
         ui.horizontal(|ui| match self.my_id() {
             Some(id) => {
                 let name = self.detected.my_name.clone().unwrap_or_else(|| "?".into());
-                ui.label(RichText::new(format!("{}  {name}", ph::IDENTIFICATION_CARD)).color(DIM)).on_hover_text(id);
+                ui.label(RichText::new(format!("{}  {name}", ph::IDENTIFICATION_CARD)).color(DIM)).tip(id);
             }
             None => {
                 ui.label(RichText::new(format!("{}  {}", ph::WARNING, tr.me_unknown)).color(ORANGE));
@@ -808,7 +808,7 @@ impl App {
                 let gap = ((ui.available_width() - 620.0) / cols as f32).clamp(16.0, 70.0);
                 egui::Grid::new("players").striped(true).num_columns(cols).spacing([gap, 8.0]).min_col_width(28.0).show(ui, |ui| {
                     let head = |ui: &mut egui::Ui, icon: &str, tip: &str| {
-                        ui.label(RichText::new(icon).strong().color(DIM).size(17.0)).on_hover_text(tip);
+                        ui.label(RichText::new(icon).strong().color(DIM).size(17.0)).tip(tip);
                     };
                     ui.label(RichText::new(tr.col_name).strong().color(DIM));
                     if wide {
@@ -834,7 +834,7 @@ impl App {
                             }
                             if p.names_count > 1 {
                                 ui.label(RichText::new(format!("{}{}", ph::CLOCK_COUNTER_CLOCKWISE, p.names_count - 1)).small().color(DIM))
-                                    .on_hover_text(tr.d_names);
+                                    .tip(tr.d_names);
                             }
                         });
                         if wide {
@@ -856,7 +856,7 @@ impl App {
                             );
                         }
                         rep_labels(ui, p.neg, p.pos, 15.0);
-                        ui.label(RichText::new(fmt_date(p.last_seen, lang, true)).color(DIM)).on_hover_text(fmt_date(p.last_seen, lang, false));
+                        ui.label(RichText::new(fmt_date(p.last_seen, lang, true)).color(DIM)).tip(fmt_date(p.last_seen, lang, false));
                         ui.end_row();
                     }
                 });
@@ -909,28 +909,28 @@ impl App {
                 ui.horizontal(|ui| {
                     w::platform_badge(ui, &d.stats.platform);
                     let short: String = rl_paths::id_key(&d.stats.id).chars().take(26).collect();
-                    ui.label(RichText::new(short).small().color(DIM)).on_hover_text(&d.stats.id);
-                    if ui.small_button(ph::COPY).on_hover_text(tr.tip_copy).clicked() {
+                    ui.label(RichText::new(short).small().color(DIM)).tip(&d.stats.id);
+                    if ui.small_button(ph::COPY).tip(tr.tip_copy).clicked() {
                         ui.ctx().copy_text(d.stats.id.clone());
                     }
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     let s = &d.stats;
-                    ui.label(RichText::new(format!("{} {}", ph::SWORD, s.against)).size(17.0)).on_hover_text(tr.tip_against);
+                    ui.label(RichText::new(format!("{} {}", ph::SWORD, s.against)).size(17.0)).tip(tr.tip_against);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("{} {}", ph::HANDSHAKE, s.with)).size(17.0)).on_hover_text(tr.tip_with);
+                    ui.label(RichText::new(format!("{} {}", ph::HANDSHAKE, s.with)).size(17.0)).tip(tr.tip_with);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("{} {}-{}", ph::TROPHY, s.wins_against, s.losses_against)).size(17.0)).on_hover_text(tr.tip_record);
+                    ui.label(RichText::new(format!("{} {}-{}", ph::TROPHY, s.wins_against, s.losses_against)).size(17.0)).tip(tr.tip_record);
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("{} {}", ph::THUMBS_DOWN, s.neg)).size(17.0).color(if s.neg > 0 { RED } else { DIM }))
-                        .on_hover_text(tr.tip_rep_col);
+                        .tip(tr.tip_rep_col);
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("{} {}", ph::THUMBS_UP, s.pos)).size(17.0).color(if s.pos > 0 { GREEN } else { DIM }))
-                        .on_hover_text(tr.tip_rep_col);
+                        .tip(tr.tip_rep_col);
                 });
                 ui.label(RichText::new(format!("{} {}", ph::CALENDAR, fmt_date(d.stats.first_seen, lang, false))).color(DIM))
-                    .on_hover_text(tr.tip_first);
+                    .tip(tr.tip_first);
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     w::section_title(ui, ph::CLOCK_COUNTER_CLOCKWISE, tr.d_names);
@@ -953,7 +953,7 @@ impl App {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 let (icon, col, tip) = relation_icon(m.relation, tr);
-                                ui.label(RichText::new(icon).color(col)).on_hover_text(tip);
+                                ui.label(RichText::new(icon).color(col)).tip(tip);
                                 result_icon(ui, tr, m.won, m.abandoned);
                                 ui.label(fmt_date(m.ended_at, lang, true));
                                 ui.label(RichText::new(arena_name(&m.arena)).color(DIM));
@@ -1049,7 +1049,7 @@ impl App {
                             egui::Grid::new(("mp", &m.guid)).num_columns(4).spacing([14.0, 6.0]).show(ui, |ui| {
                                 for p in &m.players {
                                     let (icon, c, tip) = relation_icon(p.relation, tr);
-                                    ui.label(RichText::new(icon).color(c)).on_hover_text(tip);
+                                    ui.label(RichText::new(icon).color(c)).tip(tip);
                                     if ui.link(RichText::new(&p.name).strong().color(w::team_color(p.team))).clicked() {
                                         open_player = Some(p.player_id.clone());
                                     }
@@ -1129,9 +1129,9 @@ impl App {
                         ui.label(format!("{}  {}", ph::MONITOR, tr.s_display));
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut s.settings.vote_display, VoteDisplay::InApp, format!("{} {}", ph::APP_WINDOW, tr.s_inapp))
-                                .on_hover_text(tr.tip_inapp);
+                                .tip(tr.tip_inapp);
                             ui.selectable_value(&mut s.settings.vote_display, VoteDisplay::Overlay, format!("{} {}", ph::PICTURE_IN_PICTURE, tr.s_overlay))
-                                .on_hover_text(tr.tip_overlay);
+                                .tip(tr.tip_overlay);
                             w::info(ui, if s.settings.vote_display == VoteDisplay::InApp { tr.tip_inapp } else { tr.tip_overlay });
                         });
                         ui.end_row();
@@ -1213,7 +1213,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let r = ui.label(RichText::new(format!("{icon} {text}")).color(col));
                         if !tip.is_empty() {
-                            r.on_hover_text(tip);
+                            r.tip(tip);
                         }
                         if queued > 0 && s.settings.share {
                             ui.label(RichText::new(format!("· {} {}", ph::CLOUD_ARROW_UP, fmt(tr.s_queued_fmt, &[("n", &queued)]))).color(DIM));
@@ -1271,12 +1271,12 @@ impl App {
                             match ini.packet_rate {
                                 Some(r) if r > 0.0 => {
                                     ui.label(RichText::new(format!("{} {}", ph::CHECK_CIRCLE, fmt(tr.s_api_on_fmt, &[("n", &r)]))).color(GREEN))
-                                        .on_hover_text(ini.path.display().to_string());
+                                        .tip(ini.path.display().to_string());
                                 }
                                 _ => {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(format!("{} {}", ph::WARNING, tr.s_api_off)).strong().color(ORANGE))
-                                            .on_hover_text(ini.path.display().to_string());
+                                            .tip(ini.path.display().to_string());
                                         if ui.button(RichText::new(format!("{} {}", ph::LIGHTNING, tr.s_enable)).strong()).clicked() {
                                             match rl_paths::set_packet_rate(&ini.path, 30) {
                                                 Ok(()) => s.toast(format!("{} {}", ph::CHECK_CIRCLE, tr.s_enabled_ok)),
@@ -1320,7 +1320,7 @@ impl App {
                                 w::platform_badge(ui, rl_paths::platform_of(id));
                             })
                             .response
-                            .on_hover_text(id);
+                            .tip(id);
                         }
                         None => {
                             ui.label(RichText::new(format!("{} {}", ph::WARNING, tr.s_not_detected)).color(ORANGE));
@@ -1385,7 +1385,7 @@ impl App {
                         if ui.button(format!("{} {}", ph::FOLDER_OPEN, tr.s_open)).clicked() {
                             let _ = std::process::Command::new("explorer").arg(&dir).spawn();
                         }
-                        ui.add(egui::Label::new(RichText::new(dir.display().to_string()).small().color(DIM)).truncate()).on_hover_text(dir.display().to_string());
+                        ui.add(egui::Label::new(RichText::new(dir.display().to_string()).small().color(DIM)).truncate()).tip(dir.display().to_string());
                     });
                     if let Some(e) = &s.db_error {
                         ui.label(RichText::new(format!("{} {} : {e}", ph::WARNING, tr.error)).color(RED));
@@ -1612,7 +1612,7 @@ impl App {
 
         match &self.detected.install_dir {
             Some(dir) => {
-                Self::wz_status(ui, true, tr.w_rl_found).on_hover_text(dir.display().to_string());
+                Self::wz_status(ui, true, tr.w_rl_found).tip(dir.display().to_string());
             }
             None => {
                 Self::wz_status(ui, false, tr.s_rl_missing);
@@ -2003,7 +2003,7 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
         }
         if known.is_positive() {
             ui.interact(known, ui.id().with(("known", i)), egui::Sense::hover())
-                .on_hover_text(fmt(tr.tip_known_fmt, &[("neg", &e.known_neg), ("pos", &e.known_pos)]));
+                .tip(fmt(tr.tip_known_fmt, &[("neg", &e.known_neg), ("pos", &e.known_pos)]));
         }
 
         // Note −1 / 0 / +1 à droite, points de la partie juste avant.
@@ -2016,7 +2016,7 @@ fn vote_card(ui: &mut egui::Ui, v: &mut VoteSession, tr: &T, modifier: Modifier,
             egui::FontId::proportional(15.0),
             Color32::from_rgb(205, 208, 220),
         );
-        ui.interact(score, ui.id().with(("score", i)), egui::Sense::hover()).on_hover_text(tr.tip_score);
+        ui.interact(score, ui.id().with(("score", i)), egui::Sense::hover()).tip(tr.tip_score);
         if let Some(r) = clicked_rep {
             e.rep = r;
             v.cursor = i;
@@ -2289,14 +2289,14 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
                 fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)])
             };
             let local = egui::Rect::from_min_max(rep.min, egui::pos2(rep.left() + rep_w * 2.0, rep.bottom()));
-            ui.interact(local, ui.id().with(("rep", &pl.primary_id)), egui::Sense::hover()).on_hover_text(tip);
+            ui.interact(local, ui.id().with(("rep", &pl.primary_id)), egui::Sense::hover()).tip(tip);
         }
         // RÉPUTATION commune (serveur).
         let com = egui::Rect::from_center_size(egui::pos2(com_c(row), cy), egui::vec2(rep_w - 14.0, 30.0));
         let tip = shared_rep_cell(ui.painter(), com, rv, shared, tr);
         let voters = rv.rep.get(&pl.primary_id).map(|r| r.voters).unwrap_or(0);
         let tip = tip.replace("{n}", &voters.to_string());
-        ui.interact(com, ui.id().with(("com", &pl.primary_id)), egui::Sense::hover()).on_hover_text(tip);
+        ui.interact(com, ui.id().with(("com", &pl.primary_id)), egui::Sense::hover()).tip(tip);
 
         // Stats du jeu, plus discrètes.
         for (j, &c) in shown.iter().enumerate() {
@@ -2321,7 +2321,7 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
             ui.add(egui::Label::new(RichText::new(&pl.name).strong().size(18.0).color(Color32::WHITE)).truncate());
             if let Some(s) = old_name {
                 ui.add(egui::Label::new(RichText::new(format!("{} {}", ph::CLOCK_COUNTER_CLOCKWISE, s.name)).size(12.5).italics().color(Color32::from_rgb(230, 230, 240))).truncate())
-                    .on_hover_text(tr.tip_old_name);
+                    .tip(tr.tip_old_name);
             }
         });
         // Le bloc du pseudo peut être moins haut que la ligne : on repart bien sous la ligne.
@@ -2379,12 +2379,12 @@ fn p_text(p: &egui::Painter, pos: egui::Pos2, text: String, size: f32, color: Co
 
 fn result_icon(ui: &mut egui::Ui, tr: &T, won: Option<bool>, abandoned: bool) {
     match won {
-        Some(true) => ui.label(RichText::new(ph::TROPHY).color(GREEN)).on_hover_text(tr.res_win),
-        Some(false) => ui.label(RichText::new(ph::X_CIRCLE).color(RED)).on_hover_text(tr.res_loss),
+        Some(true) => ui.label(RichText::new(ph::TROPHY).color(GREEN)).tip(tr.res_win),
+        Some(false) => ui.label(RichText::new(ph::X_CIRCLE).color(RED)).tip(tr.res_loss),
         None => ui.label(RichText::new(ph::MINUS).color(DIM)),
     };
     if abandoned {
-        ui.label(RichText::new(ph::SIGN_OUT).color(DIM)).on_hover_text(tr.abandoned);
+        ui.label(RichText::new(ph::SIGN_OUT).color(DIM)).tip(tr.abandoned);
     }
 }
 
@@ -2404,7 +2404,7 @@ fn vote_selector(ui: &mut egui::Ui, tr: &T, cur: Option<i64>) -> Option<Option<i
             let on = cur == val;
             let text = RichText::new(label).color(if on { Color32::WHITE } else { DIM });
             let b = egui::Button::new(text).fill(if on { fill } else { Color32::TRANSPARENT }).stroke(egui::Stroke::NONE).min_size(egui::vec2(34.0, 0.0));
-            if ui.add(b).on_hover_text(tip).clicked() && !on {
+            if ui.add(b).tip(tip).clicked() && !on {
                 out = Some(val);
             }
         }
@@ -2441,7 +2441,7 @@ fn rep_switch(ui: &egui::Ui, rect: egui::Rect, cur: i64, tr: &T, id: egui::Id) -
     ui.painter().rect_stroke(rect, CornerRadius::same(14), egui::Stroke::new(1.0_f32, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
     for (k, (val, icon, tip, fill)) in opts.into_iter().enumerate() {
         let seg = egui::Rect::from_min_size(egui::pos2(rect.left() + seg_w * k as f32, rect.top()), egui::vec2(seg_w, rect.height()));
-        let resp = ui.interact(seg, id.with(k), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        let resp = ui.interact(seg, id.with(k), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).tip(tip);
         let on = cur == val;
         if on {
             let r = CornerRadius {

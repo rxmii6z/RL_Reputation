@@ -21,6 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_SERVER: &str = "https://rl-reputation.remihost.fr";
+/// Délai avant de retenter l'inscription après un refus (ban, trop d'installations sur ce PC).
+const BLOCKED_RETRY: Duration = Duration::from_secs(3600);
 
 const PING_EVERY: Duration = Duration::from_secs(60);
 /// Réputation gardée en cache 1 h.
@@ -432,6 +434,8 @@ struct Worker {
     registered: Option<(String, Option<String>)>,
     /// Refus définitif du serveur (ban, trop d'installations) pour cette configuration.
     blocked: Option<(Status, (String, Option<String>))>,
+    /// Le refus peut être levé côté serveur (ban expiré, installation libérée) : on retente de temps en temps.
+    blocked_retry: Instant,
     next_register: Instant,
     register_fails: u32,
     last_ping: Option<Instant>,
@@ -496,6 +500,7 @@ impl Worker {
                 let st = if code == "banned" { Status::Banned } else { Status::TooManyInstalls };
                 self.status = st.clone();
                 self.blocked = Some((st, cfg.clone()));
+                self.blocked_retry = Instant::now() + BLOCKED_RETRY;
                 false
             }
             _ => {
@@ -548,6 +553,7 @@ impl Worker {
                 Reply::Http(403, code) if code == "banned" => {
                     self.status = Status::Banned;
                     self.blocked = self.registered.clone().map(|c| (Status::Banned, c));
+                    self.blocked_retry = Instant::now() + BLOCKED_RETRY;
                     self.registered = None;
                     break;
                 }
@@ -680,7 +686,7 @@ impl Worker {
     fn work(&mut self, server: &str, my_id: Option<String>) {
         let cfg = (server.trim().trim_end_matches('/').to_string(), my_id);
         if let Some((st, c)) = &self.blocked {
-            if *c == cfg {
+            if *c == cfg && Instant::now() < self.blocked_retry {
                 self.status = st.clone();
                 return;
             }
@@ -728,6 +734,7 @@ pub fn spawn(db_path: PathBuf, net: NetRef, shared: SharedRef, kick: Receiver<()
                 hw: None,
                 registered: None,
                 blocked: None,
+                blocked_retry: Instant::now(),
                 next_register: Instant::now(),
                 register_fails: 0,
                 last_ping: None,

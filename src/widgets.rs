@@ -15,6 +15,17 @@ pub const PANEL: Color32 = Color32::from_rgb(27, 28, 36);
 pub const CARD: Color32 = Color32::from_rgb(34, 35, 45);
 pub const CARD_HI: Color32 = Color32::from_rgb(52, 54, 72);
 
+/// Infobulle avec curseur « main » au survol, pour signaler qu'il y a une explication.
+pub trait Tip {
+    fn tip(self, text: impl Into<egui::WidgetText>) -> Response;
+}
+
+impl Tip for Response {
+    fn tip(self, text: impl Into<egui::WidgetText>) -> Response {
+        self.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(text)
+    }
+}
+
 pub fn team_color(team: i64) -> Color32 {
     if team == 0 {
         BLUE
@@ -44,7 +55,7 @@ pub fn platform_badge(ui: &mut egui::Ui, platform: &str) -> Response {
         "switch" => ("Switch".to_string(), Color32::from_rgb(190, 20, 30)),
         _ => (platform.to_string(), Color32::from_rgb(60, 60, 68)),
     };
-    badge(ui, &txt, bg, Color32::WHITE).on_hover_text(platform)
+    badge(ui, &txt, bg, Color32::WHITE).tip(platform)
 }
 
 fn glyph_size(ui: &egui::Ui) -> f32 {
@@ -156,5 +167,5 @@ pub fn card() -> egui::Frame {
 
 /// Petite icône ⓘ avec infobulle.
 pub fn info(ui: &mut egui::Ui, tip: &str) {
-    ui.label(egui::RichText::new(ph::INFO).color(DIM)).on_hover_text(tip);
+    ui.label(egui::RichText::new(ph::INFO).color(DIM)).tip(tip);
 }
