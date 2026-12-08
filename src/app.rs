@@ -7,6 +7,7 @@ use crate::rl_paths::{self, Detected, StatsIni};
 use crate::settings::{self, Settings, TimeoutAction, VoteDisplay, APP_NAME};
 use crate::stats_api::{self, ApiPlayer};
 use crate::system;
+use crate::update::{self, UpdateRef};
 use crate::widgets::{self as w, Tip, BLUE, CARD, CARD_HI, DIM, GREEN, ORANGE, RED, TEXT};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use egui_phosphor::regular as ph;
@@ -167,6 +168,8 @@ pub struct App {
     /// « Supprimer mes données du serveur » : en attente de confirmation / de réponse.
     forget_armed: bool,
     forget_pending: bool,
+    /// Recherche de mise à jour sur GitHub.
+    update: UpdateRef,
 }
 
 impl App {
@@ -204,6 +207,9 @@ impl App {
         rec::spawn(settings::db_path(), api_rx, shared.clone(), net_kick.clone(), repaint.clone());
         let net: NetRef = Arc::default();
         net::spawn(settings::db_path(), net.clone(), shared.clone(), kick_rx, repaint.clone());
+        let update: UpdateRef = Arc::default();
+        update.lock().unwrap().enabled = settings.check_updates;
+        update::spawn(update.clone(), repaint.clone());
 
         let tr = t(settings.lang);
         let tray = system::create_tray(tr.tray_open, tr.tray_quit, repaint.clone());
@@ -260,6 +266,7 @@ impl App {
             net_kick,
             forget_armed: false,
             forget_pending: false,
+            update,
         };
         app.refresh_pending();
         app.push_config();
@@ -277,6 +284,7 @@ impl App {
             s.overlay = self.settings.vote_display == VoteDisplay::Overlay;
             s.share = self.settings.share;
         }
+        self.update.lock().unwrap().enabled = self.settings.check_updates;
         let mut n = self.net.lock().unwrap();
         let changed = n.share != self.settings.share || n.server != self.settings.server_url || n.my_id != my_id;
         n.share = self.settings.share;
@@ -1102,6 +1110,12 @@ impl App {
                             ui.selectable_value(&mut s.settings.lang, Lang::En, "English");
                         });
                         ui.end_row();
+                        ui.label(format!("{}  {}", ph::ARROW_CIRCLE_UP, tr.s_updates));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut s.settings.check_updates, "");
+                            w::info(ui, tr.tip_updates);
+                        });
+                        ui.end_row();
                         ui.label(format!("{}  {}", ph::TEXT_AA, tr.s_scale));
                         ui.add(
                             egui::Slider::new(&mut s.settings.ui_scale, 0.8..=1.8)
@@ -1845,6 +1859,37 @@ impl App {
     // Infos
     // ------------------------------------------------------------------
 
+    /// Bandeau « nouvelle version » sous la barre du haut, jusqu'à « Plus tard ».
+    fn update_bar(&mut self, ctx: &egui::Context) {
+        if !self.settings.check_updates {
+            return;
+        }
+        let Some(r) = self.update.lock().unwrap().newer.clone() else { return };
+        if self.settings.skipped_update == r.version {
+            return;
+        }
+        let tr = self.tr();
+        egui::TopBottomPanel::top("update_bar")
+            .frame(egui::Frame::new().fill(Color32::from_rgb(44, 36, 22)).inner_margin(egui::Margin::symmetric(16, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ph::ARROW_CIRCLE_UP).size(18.0).color(ORANGE));
+                    ui.label(RichText::new(fmt(tr.upd_new_fmt, &[("v", &r.version)])).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tr.upd_later).clicked() {
+                            self.settings.skipped_update = r.version.clone();
+                            self.settings.save();
+                        }
+                        let dl = egui::Button::new(RichText::new(format!("{}  {}", ph::DOWNLOAD_SIMPLE, tr.upd_download)).color(Color32::WHITE))
+                            .fill(Color32::from_rgb(150, 45, 55));
+                        if ui.add(dl).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(&r.url));
+                        }
+                    });
+                });
+            });
+    }
+
     fn about_tab(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1853,6 +1898,16 @@ impl App {
                 ui.label(RichText::new(ph::SKULL).size(64.0).color(RED));
                 ui.label(RichText::new(APP_NAME).strong().size(34.0).color(TEXT));
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(DIM));
+                let (newer, checked) = {
+                    let u = self.update.lock().unwrap();
+                    (u.newer.clone(), u.checked)
+                };
+                if let Some(r) = newer.filter(|_| self.settings.check_updates) {
+                    let text = format!("{}  {}", ph::ARROW_CIRCLE_UP, fmt(tr.upd_new_fmt, &[("v", &r.version)]));
+                    ui.hyperlink_to(RichText::new(text).color(ORANGE), r.url);
+                } else if checked && self.settings.check_updates {
+                    ui.label(RichText::new(format!("{}  {}", ph::CHECK_CIRCLE, tr.upd_ok)).color(GREEN));
+                }
                 ui.add_space(8.0);
                 ui.label(RichText::new(tr.about_tagline).size(17.0));
                 ui.add_space(10.0);
@@ -2497,6 +2552,9 @@ impl eframe::App for App {
 
         if self.wizard.is_none() {
             self.top_bar(ctx);
+            if self.vote.is_none() {
+                self.update_bar(ctx);
+            }
         }
 
         if let Some((msg, at)) = &self.toast {

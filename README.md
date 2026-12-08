@@ -33,7 +33,8 @@ If you turn on **sharing**, you also see the **shared reputation** of the player
 - 🎮 **Xbox, PS5 and PS4** controllers (USB or Bluetooth).
 - 🫥 Runs **in the background** (hidden tray icons) and can **start with Windows**.
 - 🌍 English and French, adjustable text size.
-- 🔒 **Private by default**: without sharing, everything stays on your PC and nothing is sent anywhere.
+- 🔔 Tells you when a **new version** is out (a banner with a download link; nothing installs by itself).
+- 🔒 **Private by default**: without sharing, your data stays on your PC. The only other request is the once-a-day update check, which asks GitHub for the latest version number (can be turned off in **Settings → General**).
 
 <img src="docs/en/live.png" width="720" alt="Live scoreboard">
 
@@ -159,7 +160,8 @@ Si tu actives le **partage**, tu vois aussi la **réputation commune** des joueu
 - 🎮 Manettes **Xbox, PS5 et PS4** (USB ou Bluetooth).
 - 🫥 Tourne **en arrière-plan** (icônes cachées) et peut **se lancer avec Windows**.
 - 🌍 Français et anglais, taille du texte réglable.
-- 🔒 **Privé par défaut** : sans partage, tout reste sur ton PC et rien n'est envoyé nulle part.
+- 🔔 Te prévient quand une **nouvelle version** sort (un bandeau avec un lien de téléchargement ; rien ne s'installe tout seul).
+- 🔒 **Privé par défaut** : sans partage, tes données restent sur ton PC. La seule autre requête est la vérification de mise à jour, une fois par jour, qui demande à GitHub le numéro de la dernière version (désactivable dans **Réglages → Général**).
 
 <img src="docs/fr/live.png" width="720" alt="Tableau des scores en direct">
 

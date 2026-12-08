@@ -49,6 +49,10 @@ pub struct Settings {
     pub share: bool,
     /// Adresse du serveur (réglage avancé, pour tester avec un serveur local).
     pub server_url: String,
+    /// Vérifier sur GitHub s'il existe une version plus récente.
+    pub check_updates: bool,
+    /// Version dont l'utilisateur a fermé le bandeau (« Plus tard »).
+    pub skipped_update: String,
 }
 
 impl Default for Settings {
@@ -73,6 +77,8 @@ impl Default for Settings {
             autostart_hidden: true,
             share: false,
             server_url: crate::net::DEFAULT_SERVER.into(),
+            check_updates: true,
+            skipped_update: String::new(),
         }
     }
 }

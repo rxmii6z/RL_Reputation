@@ -11,6 +11,7 @@ mod rl_paths;
 mod settings;
 mod stats_api;
 mod system;
+mod update;
 mod widgets;
 
 use eframe::egui::{self, FontFamily, FontId, TextStyle};
