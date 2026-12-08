@@ -20,6 +20,8 @@
 
 > Windows may say *"Windows protected your PC"* because the app isn't code-signed. Click **More info → Run anyway**.
 
+Builds are made by GitHub Actions from the public source code. **Code signing:** free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org) (application in progress, files not signed yet).
+
 [Privacy policy](https://github.com/rxmii6z/RL_Reputation/blob/main/PRIVACY.md) · [Code signing policy](https://github.com/rxmii6z/RL_Reputation#code-signing-policy)
 
 ---
@@ -45,5 +47,7 @@
 - `SHA256SUMS.txt` : empreintes des fichiers.
 
 > Windows peut afficher *« Windows a protégé votre ordinateur »* car l'app n'est pas signée. Clique sur **Informations complémentaires → Exécuter quand même**.
+
+Les fichiers sont construits par GitHub Actions à partir du code public. **Signature :** signature gratuite par [SignPath.io](https://about.signpath.io), certificat de [SignPath Foundation](https://signpath.org) (demande en cours, fichiers pas encore signés).
 
 [Politique de confidentialité](https://github.com/rxmii6z/RL_Reputation/blob/main/PRIVACY.md) · [Politique de signature (Code signing policy)](https://github.com/rxmii6z/RL_Reputation#code-signing-policy)
