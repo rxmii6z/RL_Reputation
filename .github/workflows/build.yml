@@ -1,0 +1,132 @@
+# Construit RL_Reputation sur GitHub (exe, installateur, version portable).
+# - Lancement manuel (Actions > Build > Run workflow) : fichiers dans les « artifacts » du run.
+# - Tag vX.Y.Z poussé : idem, puis brouillon de release (ou mise à jour des fichiers si elle existe).
+# - Signature SignPath : activée dès que la variable SIGNPATH_ORGANIZATION_ID et le secret
+#   SIGNPATH_API_TOKEN existent dans le dépôt (Settings > Secrets and variables > Actions).
+name: Build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust stable
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Le tag $env:GITHUB_REF_NAME ne correspond pas à la version v$v de Cargo.toml"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      # --- Signature de l'exe (avant de l'emballer dans l'installateur) ---
+      - name: Upload unsigned exe
+        id: unsigned-exe
+        if: env.SIGN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-exe
+          path: target/release/rl_reputation.exe
+
+      - name: Sign exe (SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'RL_Reputation' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: exe
+          github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: target/release
+
+      # --- Installateur et version portable ---
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q "/DAppVersion=${{ steps.version.outputs.version }}" installer\rl_reputation.iss
+          if ($LASTEXITCODE) { throw "ISCC a échoué ($LASTEXITCODE)" }
+
+      - name: Upload unsigned installer
+        id: unsigned-setup
+        if: env.SIGN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-installer
+          path: dist/RL_Reputation_Setup_${{ steps.version.outputs.version }}.exe
+
+      - name: Sign installer (SignPath)
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'RL_Reputation' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist
+
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path target\release\rl_reputation.exe -DestinationPath "dist\RL_Reputation_${{ steps.version.outputs.version }}_portable.zip" -Force
+
+      - name: Checksums
+        shell: pwsh
+        run: Get-FileHash dist\*.exe, dist\*.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Tee-Object dist\SHA256SUMS.txt
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: RL_Reputation_${{ steps.version.outputs.version }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      # --- Release (tags seulement) : brouillon à relire et publier à la main ---
+      - name: Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $files = (Get-ChildItem dist\*.exe, dist\*.zip, dist\SHA256SUMS.txt).FullName
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --draft --title "RL_Reputation $tag" --notes-file .github/release-notes.md
+          }

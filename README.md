@@ -7,7 +7,7 @@
 **Remember every Rocket League player you meet, rate them 👍 or 👎, and see who is known to be toxic.**
 **Garde en mémoire chaque joueur croisé sur Rocket League, note-les 👍 ou 👎, et vois qui est connu pour être toxique.**
 
-[🇬🇧 English](#-english) · [🇫🇷 Français](#-français) · [⬇️ Download / Télécharger](https://github.com/rxmii6z/RL_Reputation/releases) · [🌐 Website / Site](https://rl-reputation.remihost.fr)
+[🇬🇧 English](#-english) · [🇫🇷 Français](#-français) · [⬇️ Download / Télécharger](https://github.com/rxmii6z/RL_Reputation/releases) · [🌐 Website / Site](https://rl-reputation.remihost.fr) · [🔒 Privacy / Confidentialité](PRIVACY.md) · [✍️ Code signing policy](#code-signing-policy)
 
 ![GPL v3](https://img.shields.io/badge/license-GPL%20v3-blue) ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4) ![EAC friendly](https://img.shields.io/badge/EAC-friendly-2ea44f)
 
@@ -252,6 +252,19 @@ Paramètres Windows → Applications → Applications installées → **RL_Reput
 ### Compiler soi-même
 
 Il faut [Rust](https://rustup.rs) (et [Inno Setup 6](https://jrsoftware.org/isinfo.php) pour l'installeur). Les commandes sont dans la partie anglaise ci-dessus.
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org) *(application in progress: until it is approved, release files are not signed yet)*.
+
+- **Builds:** every release file is built by [GitHub Actions](.github/workflows/build.yml) on GitHub-hosted runners, from the public source code of this repository. The `SHA256SUMS.txt` file of each release lists the checksums.
+- **Committers and reviewers:** [rxmii6z](https://github.com/rxmii6z). Changes from other people (pull requests) are reviewed before being merged.
+- **Approvers:** [rxmii6z](https://github.com/rxmii6z). Each signing request is approved by hand.
+- **Privacy:** see the [privacy policy](PRIVACY.md), also shown during installation. The app connects to GitHub to check for updates (can be turned off) and, only if you turn sharing on, to the RL_Reputation server.
+
+*Politique de signature : les fichiers des versions sont construits par GitHub Actions à partir du code public, puis signés via SignPath Foundation (demande en cours). Confidentialité : voir [PRIVACY.md](PRIVACY.md).*
 
 ---
 

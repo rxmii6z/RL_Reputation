@@ -1,0 +1,13 @@
+﻿Privacy
+
+RL_Reputation keeps your history (players met, matches, votes, notes) on your PC only. It makes only two network connections, and you can turn both off:
+
+1. Update check (on by default)
+At startup and then once a day, the app asks GitHub (api.github.com) for the latest version number. Nothing else is sent; GitHub sees your IP address, as with any website.
+To turn it off: Settings > General > Check for updates.
+
+2. Shared reputation (off by default)
+Only if you turn it on: the app sends the platform IDs and stats of the players in your matches, your +1 / -1 votes and an anonymous fingerprint of your PC to the rl-reputation.remihost.fr server. Never your name, e-mail, passwords or notes.
+To turn it off: Settings > Shared reputation. The "Delete my data from the server" button erases your identity on the server.
+
+Full policy: https://github.com/rxmii6z/RL_Reputation/blob/main/PRIVACY.md

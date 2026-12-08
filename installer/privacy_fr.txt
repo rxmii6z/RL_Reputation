@@ -1,0 +1,13 @@
+﻿Confidentialité
+
+RL_Reputation garde ton historique (joueurs croisés, matchs, votes, notes) uniquement sur ton PC. Elle ne fait que deux connexions réseau, et tu peux couper les deux :
+
+1. Vérification des mises à jour (activée par défaut)
+Au démarrage puis une fois par jour, l'app demande à GitHub (api.github.com) le numéro de la dernière version. Rien d'autre n'est envoyé ; GitHub voit ton adresse IP comme pour n'importe quel site.
+Pour couper : Réglages > Général > Vérifier les mises à jour.
+
+2. Réputation partagée (désactivée par défaut)
+Seulement si tu l'actives : l'app envoie au serveur rl-reputation.remihost.fr les ID de plateforme et les stats des joueurs de tes matchs, tes votes +1 / -1 et une empreinte anonyme de ton PC. Jamais ton pseudo, ton e-mail, tes mots de passe ni tes notes.
+Pour couper : Réglages > Réputation partagée. Le bouton « Supprimer mes données du serveur » efface ton identité sur le serveur.
+
+Politique complète : https://github.com/rxmii6z/RL_Reputation/blob/main/PRIVACY.md
