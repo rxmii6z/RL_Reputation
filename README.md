@@ -4,10 +4,10 @@
 
 # RL_Reputation
 
-**Remember every Rocket League player you meet, and rate them: 👍 or 👎.**
-**Garde en mémoire chaque joueur croisé sur Rocket League, et note-les : 👍 ou 👎.**
+**Remember every Rocket League player you meet, rate them 👍 or 👎, and see who is known to be toxic.**
+**Garde en mémoire chaque joueur croisé sur Rocket League, note-les 👍 ou 👎, et vois qui est connu pour être toxique.**
 
-[🇬🇧 English](#-english) · [🇫🇷 Français](#-français) · [⬇️ Download / Télécharger](https://github.com/rxmii6z/RL_Reputation/releases)
+[🇬🇧 English](#-english) · [🇫🇷 Français](#-français) · [⬇️ Download / Télécharger](https://github.com/rxmii6z/RL_Reputation/releases) · [🌐 Website / Site](https://rl-reputation.remihost.fr)
 
 ![GPL v3](https://img.shields.io/badge/license-GPL%20v3-blue) ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4) ![EAC friendly](https://img.shields.io/badge/EAC-friendly-2ea44f)
 
@@ -21,16 +21,19 @@
 
 RL_Reputation is a small Windows app that runs next to Rocket League. It keeps a history of every player you play with or against, and at the end of each match it asks you to rate each player **with your controller**: 👍, neutral or 👎. Next time you meet them, you'll know.
 
+If you turn on **sharing**, you also see the **shared reputation** of the players in your match, built from everyone's votes: ☠️ toxic, ⚠️ caution, ✅ fair play.
+
 ### Features
 
 - 👥 **Permanent player ID**: players are tracked by their platform ID (Epic, Steam, PlayStation, Xbox, Switch). Changing their name doesn't hide them, and you can see their old names.
 - ⚔️ Number of matches **against** and 🤝 **with** each player, plus 🏆 your win-loss record against them.
 - 👍 **End-of-match rating** with your controller: +1, neutral or −1 for each player.
-- 📡 **Live** tab: a scoreboard like the game's, showing for each player **how many times you've met them** and **their reputation** (your 👍 and 👎).
+- 📡 **Live** tab: a scoreboard like the game's, showing for each player **how many times you've met them**, **your votes** (👍 and 👎) and their **shared reputation**.
+- 🌐 **Shared reputation** (optional): see whether a player is known to be toxic or fair, and how many players are online.
 - 🎮 **Xbox, PS5 and PS4** controllers (USB or Bluetooth).
 - 🫥 Runs **in the background** (hidden tray icons) and can **start with Windows**.
 - 🌍 English and French, adjustable text size.
-- 🔒 Everything stays **on your PC**. Nothing is sent anywhere.
+- 🔒 **Private by default**: without sharing, everything stays on your PC and nothing is sent anywhere.
 
 <img src="docs/en/live.png" width="720" alt="Live scoreboard">
 
@@ -39,11 +42,32 @@ RL_Reputation is a small Windows app that runs next to Rocket League. It keeps a
 1. Download **`RL_Reputation_Setup_x.y.z.exe`** from the [Releases page](https://github.com/rxmii6z/RL_Reputation/releases).
 2. Run it. **No administrator rights needed.**
    > Windows may show *"Windows protected your PC"* because the app is not code-signed (signing certificates are expensive). Click **More info → Run anyway**.
-3. On first launch, a **1-minute setup** guides you: language, Rocket League detection, Stats API, screens, controller and background mode.
+3. On first launch, a **1-minute setup** guides you: language, Rocket League detection, Stats API, screens, controller, shared reputation and background mode.
 4. If Rocket League was running, **restart it** so it enables the Stats API.
 5. Play! At the end of each match, the vote appears.
 
 <img src="docs/en/setup.png" width="600" alt="First launch setup">
+
+### Shared reputation (optional)
+
+Sharing is **off by default**. Turn it on during setup or in **Settings → Shared reputation**.
+
+- In the **Live** tab, the **REPUTATION** column shows what everyone thinks of each player: ☠️ **toxic**, ⚠️ **caution**, ✅ **fair play**, neutral, or *few votes* when there aren't enough opinions yet.
+- At the top right: how many players are **online** right now.
+- **Give to get**: the shared reputation is the sum of shared votes. To see it, your app sends the report of your matches. Everything else works the same without sharing.
+
+| Sent | Never sent |
+|---|---|
+| The platform IDs of the players in your matches | Your name, e-mail or Epic/Steam password |
+| Team, score, goals, assists, saves and shots of each player | Your IP address (it is never stored) |
+| Your +1 / −1 votes | Your notes, your local history |
+| An anonymous fingerprint of your PC (hashed) | |
+
+- **Delete my data from the server**: erases your identity on the server (key, PC fingerprint, Rocket League ID) and turns sharing off. The votes you gave stay, but anonymous.
+- **Anti-cheat**: each install signs its requests with its own key (kept encrypted on your PC). The server checks that you really played the match: match duration, identical stats sent by other players, rate limits. Votes from new or suspicious installs count less, and a single player only ever has one voice about another.
+- The **[website](https://rl-reputation.remihost.fr)** only shows global stats (toxic players per match, by hour, by mode…), never a specific player.
+
+<img src="docs/en/share.png" width="460" alt="Shared reputation settings">
 
 ### Where does the vote appear?
 
@@ -84,7 +108,13 @@ Yes. The app doesn't read or touch the game's memory. It only uses Rocket League
 The Stats API must be enabled. In the app: **Settings → Stats API → Enable**, then restart Rocket League. If it fails (for example if the game is installed in `C:\Program Files`), open `<Rocket League folder>\TAGame\Config\DefaultStatsAPI.ini` and set `PacketSendRate=30`.
 
 **Where is my data?**
-In `%APPDATA%\RL_Reputation\` (`rl_reputation.db` and `settings.json`). When you uninstall, you can choose to keep or delete it.
+In `%APPDATA%\RL_Reputation\` (`rl_reputation.db`, `settings.json`, and `identity.bin` if you turned on sharing). When you uninstall, you can choose to keep or delete it.
+
+**The REPUTATION column shows a lock 🔒.**
+Sharing is off. Turn it on in **Settings → Shared reputation**.
+
+**Can I remove my votes or my reputation from the server?**
+**Settings → Shared reputation → Delete my data from the server** erases your identity there. The 👍/👎 *you received* are not deleted on request, otherwise a toxic player could simply start over.
 
 **How do I uninstall?**
 Windows Settings → Apps → Installed apps → **RL_Reputation** → Uninstall.
@@ -117,16 +147,19 @@ cargo run --release --example mock_rl -- --port 49200 --matches 3
 
 RL_Reputation est une petite app Windows qui tourne à côté de Rocket League. Elle garde l'historique de tous les joueurs avec qui et contre qui tu joues, et à la fin de chaque match elle te demande **à la manette** de noter chaque joueur : 👍, neutre ou 👎. La prochaine fois que tu le croises, tu le sais.
 
+Si tu actives le **partage**, tu vois aussi la **réputation commune** des joueurs de ta partie, construite avec les votes de tous : ☠️ toxique, ⚠️ attention, ✅ fair-play.
+
 ### Fonctions
 
 - 👥 **ID permanent** : chaque joueur est suivi par son ID de plateforme (Epic, Steam, PlayStation, Xbox, Switch). Changer de pseudo ne le cache pas, et tu vois ses anciens pseudos.
 - ⚔️ Nombre de matchs **contre** et 🤝 **avec** chaque joueur, et 🏆 ton bilan victoires-défaites contre lui.
 - 👍 **Note de fin de match** à la manette : +1, neutre ou −1 pour chaque joueur.
-- 📡 Onglet **Direct** : un tableau des scores comme dans le jeu, avec pour chaque joueur **combien de fois tu l'as croisé** et **sa réputation** (tes 👍 et 👎).
+- 📡 Onglet **Direct** : un tableau des scores comme dans le jeu, avec pour chaque joueur **combien de fois tu l'as croisé**, **tes votes** (👍 et 👎) et sa **réputation commune**.
+- 🌐 **Réputation partagée** (au choix) : vois si un joueur est connu pour être toxique ou fair-play, et combien de joueurs sont en ligne.
 - 🎮 Manettes **Xbox, PS5 et PS4** (USB ou Bluetooth).
 - 🫥 Tourne **en arrière-plan** (icônes cachées) et peut **se lancer avec Windows**.
 - 🌍 Français et anglais, taille du texte réglable.
-- 🔒 Tout reste **sur ton PC**. Rien n'est envoyé nulle part.
+- 🔒 **Privé par défaut** : sans partage, tout reste sur ton PC et rien n'est envoyé nulle part.
 
 <img src="docs/fr/live.png" width="720" alt="Tableau des scores en direct">
 
@@ -135,11 +168,32 @@ RL_Reputation est une petite app Windows qui tourne à côté de Rocket League. 
 1. Télécharge **`RL_Reputation_Setup_x.y.z.exe`** sur la [page Releases](https://github.com/rxmii6z/RL_Reputation/releases).
 2. Lance-le. **Pas besoin de droits administrateur.**
    > Windows peut afficher *« Windows a protégé votre ordinateur »* car l'app n'est pas signée (les certificats coûtent cher). Clique sur **Informations complémentaires → Exécuter quand même**.
-3. Au premier lancement, une **introduction d'1 minute** te guide : langue, détection de Rocket League, Stats API, écrans, manette et arrière-plan.
+3. Au premier lancement, une **introduction d'1 minute** te guide : langue, détection de Rocket League, Stats API, écrans, manette, réputation partagée et arrière-plan.
 4. Si Rocket League était ouvert, **redémarre-le** pour qu'il active la Stats API.
 5. Joue ! À la fin de chaque match, le vote apparaît.
 
 <img src="docs/fr/setup.png" width="600" alt="Introduction au premier lancement">
+
+### Réputation partagée (au choix)
+
+Le partage est **désactivé par défaut**. Active-le pendant l'introduction ou dans **Réglages → Réputation partagée**.
+
+- Dans l'onglet **Direct**, la colonne **RÉPUTATION** montre l'avis de tous sur chaque joueur : ☠️ **toxique**, ⚠️ **attention**, ✅ **fair-play**, neutre, ou *peu d'avis* s'il n'y en a pas encore assez.
+- En haut à droite : le nombre de joueurs **en ligne** en ce moment.
+- **Donnant-donnant** : la réputation commune, c'est la somme des votes partagés. Pour la voir, ton app envoie le rapport de tes matchs. Tout le reste marche pareil sans partage.
+
+| Envoyé | Jamais envoyé |
+|---|---|
+| Les ID de plateforme des joueurs de tes matchs | Ton pseudo, ton e-mail, ton mot de passe Epic/Steam |
+| Équipe, score, buts, passes, arrêts et tirs de chaque joueur | Ton adresse IP (jamais enregistrée) |
+| Tes votes +1 / −1 | Tes notes, ton historique local |
+| Une empreinte anonyme de ton PC (hachée) | |
+
+- **Supprimer mes données du serveur** : efface ton identité sur le serveur (clé, empreinte du PC, ID Rocket League) et désactive le partage. Les votes que tu as donnés restent, mais anonymes.
+- **Anti-triche** : chaque installation signe ses requêtes avec sa propre clé (gardée chiffrée sur ton PC). Le serveur vérifie que tu as vraiment joué le match : durée du match, stats identiques envoyées par d'autres joueurs, limites de débit. Les votes des installations neuves ou suspectes comptent moins, et un joueur n'a jamais qu'une seule voix sur un autre.
+- Le **[site](https://rl-reputation.remihost.fr)** ne montre que des stats globales (toxiques par match, par heure, par mode…), jamais un joueur précis.
+
+<img src="docs/fr/share.png" width="460" alt="Réglages de la réputation partagée">
 
 ### Où s'affiche le vote ?
 
@@ -182,7 +236,13 @@ Oui. L'app ne lit pas et ne modifie pas la mémoire du jeu. Elle utilise seuleme
 La Stats API doit être activée. Dans l'app : **Réglages → Stats API → Activer**, puis redémarre Rocket League. Si ça échoue (par exemple si le jeu est installé dans `C:\Program Files`), ouvre `<dossier de Rocket League>\TAGame\Config\DefaultStatsAPI.ini` et mets `PacketSendRate=30`.
 
 **Où sont mes données ?**
-Dans `%APPDATA%\RL_Reputation\` (`rl_reputation.db` et `settings.json`). À la désinstallation, tu choisis de les garder ou de les supprimer.
+Dans `%APPDATA%\RL_Reputation\` (`rl_reputation.db`, `settings.json`, et `identity.bin` si tu as activé le partage). À la désinstallation, tu choisis de les garder ou de les supprimer.
+
+**La colonne RÉPUTATION affiche un cadenas 🔒.**
+Le partage est désactivé. Active-le dans **Réglages → Réputation partagée**.
+
+**Puis-je retirer mes votes ou ma réputation du serveur ?**
+**Réglages → Réputation partagée → Supprimer mes données du serveur** efface ton identité là-bas. Les 👍/👎 *que tu as reçus* ne sont pas supprimés à la demande, sinon un toxique pourrait simplement repartir à zéro.
 
 **Comment désinstaller ?**
 Paramètres Windows → Applications → Applications installées → **RL_Reputation** → Désinstaller.

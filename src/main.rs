@@ -6,6 +6,7 @@ mod core;
 mod db;
 mod gamepad;
 mod i18n;
+mod net;
 mod rl_paths;
 mod settings;
 mod stats_api;

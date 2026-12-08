@@ -45,6 +45,10 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Lancée par Windows : démarrer directement cachée.
     pub autostart_hidden: bool,
+    /// Réputation partagée : envoi des matchs et votes au serveur (désactivé par défaut).
+    pub share: bool,
+    /// Adresse du serveur (réglage avancé, pour tester avec un serveur local).
+    pub server_url: String,
 }
 
 impl Default for Settings {
@@ -67,6 +71,8 @@ impl Default for Settings {
             onboarded: false,
             close_to_tray: true,
             autostart_hidden: true,
+            share: false,
+            server_url: crate::net::DEFAULT_SERVER.into(),
         }
     }
 }

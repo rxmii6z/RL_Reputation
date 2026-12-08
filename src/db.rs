@@ -122,6 +122,20 @@ pub struct Db {
     conn: Connection,
 }
 
+/// Un envoi en attente vers le serveur.
+#[derive(Clone, Debug)]
+pub struct OutboxItem {
+    pub id: i64,
+    pub kind: String,
+    pub body: String,
+    pub created_at: i64,
+    pub attempts: i64,
+    pub next_try: i64,
+}
+
+/// Taille maximale de la boîte d'envoi (les plus anciens partent en premier).
+const OUTBOX_MAX: i64 = 500;
+
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -164,6 +178,16 @@ CREATE TABLE IF NOT EXISTS match_players(
 );
 CREATE INDEX IF NOT EXISTS idx_mp_player ON match_players(player_id);
 CREATE INDEX IF NOT EXISTS idx_matches_ended ON matches(ended_at);
+-- Boîte d'envoi vers le serveur (réputation partagée) : rien n'est perdu hors ligne.
+CREATE TABLE IF NOT EXISTS outbox(
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    key         TEXT NOT NULL DEFAULT '',
+    body        TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    next_try    INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 const STATS_SQL: &str = r#"
@@ -274,6 +298,63 @@ impl Db {
             params![match_guid, player_id, rep.map(|v| v.clamp(-1, 1))],
         )?;
         Ok(())
+    }
+
+    /// Ajoute un envoi. `replace` : remplace l'envoi du même type et de même clé
+    /// encore en attente (« match commencé » renvoyé avec plus de joueurs).
+    pub fn outbox_push(&self, kind: &str, key: &str, body: &str, now: i64, replace: bool) -> rusqlite::Result<()> {
+        if replace {
+            self.conn.execute("DELETE FROM outbox WHERE kind = ?1 AND key = ?2", params![kind, key])?;
+        }
+        self.conn.execute(
+            "INSERT INTO outbox(kind, key, body, created_at) VALUES (?1,?2,?3,?4)",
+            params![kind, key, body, now],
+        )?;
+        self.conn.execute(
+            "DELETE FROM outbox WHERE id <= (SELECT MAX(id) FROM outbox) - ?1",
+            params![OUTBOX_MAX],
+        )?;
+        Ok(())
+    }
+
+    /// Les premiers envois, dans l'ordre (un rapport de match passe avant ses votes).
+    pub fn outbox_head(&self, limit: i64) -> rusqlite::Result<Vec<OutboxItem>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, kind, body, created_at, attempts, next_try FROM outbox ORDER BY id LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit], |r| {
+            Ok(OutboxItem {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                body: r.get(2)?,
+                created_at: r.get(3)?,
+                attempts: r.get(4)?,
+                next_try: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn outbox_done(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn outbox_retry(&self, id: i64, next_try: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = attempts + 1, next_try = ?2 WHERE id = ?1",
+            params![id, next_try],
+        )?;
+        Ok(())
+    }
+
+    pub fn outbox_clear(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM outbox", [])?;
+        Ok(())
+    }
+
+    pub fn outbox_len(&self) -> i64 {
+        self.conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap_or(0)
     }
 
     pub fn set_notes(&self, player_id: &str, notes: &str) -> rusqlite::Result<()> {

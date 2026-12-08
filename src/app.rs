@@ -2,6 +2,7 @@ use crate::core::{self as rec, LivePlayer, LiveView, SharedRef};
 use crate::db::{self, Db, MatchRow, NameRow, PlayerMatchRow, PlayerStats, Relation};
 use crate::gamepad::{self, Btn, Modifier, PadKind, PadMsg};
 use crate::i18n::{fmt, t, Lang, T};
+use crate::net::{self, NetRef, Status};
 use crate::rl_paths::{self, Detected, StatsIni};
 use crate::settings::{self, Settings, TimeoutAction, VoteDisplay, APP_NAME};
 use crate::stats_api::{self, ApiPlayer};
@@ -10,7 +11,8 @@ use crate::widgets::{self as w, BLUE, CARD, CARD_HI, DIM, GREEN, ORANGE, RED, TE
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use egui_phosphor::regular as ph;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -71,7 +73,14 @@ struct Wizard {
     autostart: bool,
 }
 
-const WIZARD_STEPS: usize = 6;
+const WIZARD_STEPS: usize = 7;
+
+/// Réputation commune pour le tableau du Direct.
+struct RepView {
+    share: bool,
+    offline: bool,
+    rep: HashMap<String, net::Rep>,
+}
 
 struct VoteEntry {
     player_id: String,
@@ -151,6 +160,13 @@ pub struct App {
     frames: u64,
     autostart: bool,
     wizard: Option<Wizard>,
+
+    /// Réputation partagée (thread réseau).
+    net: NetRef,
+    net_kick: Sender<()>,
+    /// « Supprimer mes données du serveur » : en attente de confirmation / de réponse.
+    forget_armed: bool,
+    forget_pending: bool,
 }
 
 impl App {
@@ -183,7 +199,11 @@ impl App {
         let api_reconnect = Arc::new(AtomicBool::new(false));
         let (api_tx, api_rx) = channel();
         stats_api::spawn(api_target.clone(), api_reconnect.clone(), api_tx, repaint.clone());
-        rec::spawn(settings::db_path(), api_rx, shared.clone(), repaint.clone());
+        // Réputation partagée : thread réseau, réveillé dès qu'un envoi attend.
+        let (net_kick, kick_rx) = channel();
+        rec::spawn(settings::db_path(), api_rx, shared.clone(), net_kick.clone(), repaint.clone());
+        let net: NetRef = Arc::default();
+        net::spawn(settings::db_path(), net.clone(), shared.clone(), kick_rx, repaint.clone());
 
         let tr = t(settings.lang);
         let tray = system::create_tray(tr.tray_open, tr.tray_quit, repaint.clone());
@@ -236,6 +256,10 @@ impl App {
             frames: 0,
             autostart: system::autostart_value().is_some(),
             wizard,
+            net,
+            net_kick,
+            forget_armed: false,
+            forget_pending: false,
         };
         app.refresh_pending();
         app.push_config();
@@ -245,11 +269,43 @@ impl App {
     /// Envoie à l'enregistreur la config dont il a besoin.
     fn push_config(&self) {
         let my_id = self.my_id();
-        let mut s = self.shared.lock().unwrap();
-        s.my_id = my_id;
-        s.record_offline = self.settings.record_offline;
-        s.vote_popup = self.settings.vote_popup;
-        s.overlay = self.settings.vote_display == VoteDisplay::Overlay;
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.my_id = my_id.clone();
+            s.record_offline = self.settings.record_offline;
+            s.vote_popup = self.settings.vote_popup;
+            s.overlay = self.settings.vote_display == VoteDisplay::Overlay;
+            s.share = self.settings.share;
+        }
+        let mut n = self.net.lock().unwrap();
+        let changed = n.share != self.settings.share || n.server != self.settings.server_url || n.my_id != my_id;
+        n.share = self.settings.share;
+        n.server = self.settings.server_url.clone();
+        n.my_id = my_id;
+        drop(n);
+        if changed {
+            net::kick(&self.net_kick);
+        }
+    }
+
+    /// Partage désactivé : on vide la boîte d'envoi (plus rien ne part).
+    fn on_share_changed(&mut self, before: bool) {
+        if before && !self.settings.share {
+            if let Some(db) = &self.db {
+                let _ = db.outbox_clear();
+            }
+        }
+    }
+
+    /// Envoie des votes au serveur (si le partage est activé).
+    fn share_votes(&self, guid: &str, votes: &[(String, i64)]) {
+        if !self.settings.share || votes.is_empty() {
+            return;
+        }
+        if let Some(db) = &self.db {
+            net::enqueue_votes(db, guid, votes);
+            net::kick(&self.net_kick);
+        }
     }
 
     fn tr(&self) -> &'static T {
@@ -312,6 +368,22 @@ impl App {
             }
         }
 
+        let forget = self.net.lock().unwrap().forget_result.take();
+        if let Some(r) = forget {
+            self.forget_pending = false;
+            match r {
+                Ok(()) => {
+                    self.settings.share = false;
+                    self.settings.save();
+                    let msg = format!("{} {}", ph::CHECK_CIRCLE, self.tr().forget_ok);
+                    self.toast(msg);
+                }
+                Err(e) => {
+                    let msg = format!("{} : {e}", self.tr().error);
+                    self.toast(msg);
+                }
+            }
+        }
         self.push_config();
         let (votes, version, error, woke) = {
             let mut s = self.shared.lock().unwrap();
@@ -425,6 +497,11 @@ impl App {
             };
             let _ = db.set_vote(&v.match_guid, &e.player_id, vote);
         }
+        // Seuls les ±1 partent : le rapport de match suffit pour les neutres.
+        if matches!(action, VoteAction::Confirm) {
+            let votes: Vec<(String, i64)> = v.entries.iter().filter(|e| e.rep != 0).map(|e| (e.player_id.clone(), e.rep)).collect();
+            self.share_votes(&v.match_guid, &votes);
+        }
         if !matches!(action, VoteAction::Later) {
             let msg = format!("{} {}", ph::CHECK_CIRCLE, self.tr().vote_saved);
             self.toast(msg);
@@ -498,6 +575,8 @@ impl App {
             .frame(egui::Frame::new().fill(w::PANEL).inner_margin(egui::Margin::symmetric(14, 10)))
             .show(ctx, |ui| {
                 let narrow = ui.available_width() < 780.0;
+                // Texte « en ligne » raccourci quand la place manque (sinon il chevauche les onglets).
+                let roomy = ui.available_width() >= 1280.0;
                 ui.horizontal(|ui| {
                     let logo = if narrow { ph::SKULL.to_string() } else { format!("{}  {APP_NAME}", ph::SKULL) };
                     ui.label(RichText::new(logo).strong().size(21.0).color(RED));
@@ -529,6 +608,10 @@ impl App {
                             (ph::LINK_BREAK, ORANGE, tr.tip_api_off)
                         };
                         ui.label(RichText::new(icon).size(19.0).color(col)).on_hover_text(tip);
+                        ui.add_space(8.0);
+                        if self.online_badge(ui, narrow, roomy) {
+                            self.tab = Tab::Settings;
+                        }
                         if self.pending > 0 {
                             ui.add_space(6.0);
                             let r = ui
@@ -543,6 +626,39 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// Joueurs en ligne (réponse au ping) : point vert, gris hors ligne.
+    /// Renvoie `true` si on clique dessus (ouvre les réglages).
+    fn online_badge(&self, ui: &mut egui::Ui, narrow: bool, roomy: bool) -> bool {
+        let tr = self.tr();
+        if !self.settings.share {
+            let b = egui::Button::new(RichText::new(ph::GLOBE_X).size(18.0).color(DIM)).frame(false);
+            return ui.add(b).on_hover_text(tr.tip_share_off).clicked();
+        }
+        let (status, online) = {
+            let n = self.net.lock().unwrap();
+            (n.status.clone(), n.online)
+        };
+        let short = |s: &str| if narrow { String::new() } else { s.to_string() };
+        let (dot, text, tip) = match (&status, online) {
+            (Status::Online, Some(o)) => {
+                let full = if o.online == 1 { tr.online_one } else { tr.online_fmt };
+                let label = fmt(if roomy { full } else { tr.online_short_fmt }, &[("n", &o.online)]);
+                let text = if narrow { o.online.to_string() } else { label };
+                (GREEN, text, fmt(tr.online_tip_fmt, &[("n", &o.online), ("m", &o.in_match)]))
+            }
+            (Status::Offline(e), _) => (DIM, short(tr.offline), format!("{}\n{e}", tr.tip_rep_offline)),
+            (Status::Banned, _) => (RED, short(tr.offline), tr.st_banned.to_string()),
+            (Status::TooManyInstalls, _) => (ORANGE, short(tr.offline), tr.st_too_many.to_string()),
+            _ => (DIM, "…".to_string(), tr.st_connecting.to_string()),
+        };
+        // De droite à gauche : le texte, puis le point à sa gauche.
+        let col = if dot == GREEN { TEXT } else { DIM };
+        let r = ui.add(egui::Button::new(RichText::new(text).size(14.5).color(col)).frame(false)).on_hover_text(&tip);
+        let (rect, dot_r) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::click());
+        ui.painter().circle_filled(rect.center(), 4.5, dot);
+        r.clicked() || dot_r.on_hover_text(tip).clicked()
     }
 
     // ------------------------------------------------------------------
@@ -598,6 +714,21 @@ impl App {
                 .unwrap_or_else(|| m.players.iter().filter(|lp| lp.p.team == team).map(|lp| lp.p.goals).sum())
         };
         ui.vertical_centered(|ui| scoreboard_hud(ui, m, tr, score_of(0), score_of(1)));
+        let rv = {
+            let n = self.net.lock().unwrap();
+            RepView {
+                share: self.settings.share,
+                offline: matches!(n.status, Status::Offline(_) | Status::Banned | Status::TooManyInstalls),
+                rep: n.rep.clone(),
+            }
+        };
+        let mut open_settings = false;
+        if !rv.share {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}  {}", ph::LOCK_SIMPLE, tr.live_share_off)).color(DIM));
+                open_settings = ui.small_button(tr.live_share_btn).clicked();
+            });
+        }
         ui.add_space(12.0);
         // Comme dans le jeu : en fin de match, l'équipe gagnante passe en haut.
         let order = if m.ended && m.winner == Some(1) { [1, 0] } else { [0, 1] };
@@ -606,9 +737,12 @@ impl App {
                 if i > 0 {
                     ui.add_space(16.0);
                 }
-                team_board(ui, m, team, score_of(team), tr);
+                team_board(ui, m, team, score_of(team), tr, &rv);
             }
         });
+        if open_settings {
+            self.tab = Tab::Settings;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -851,6 +985,8 @@ impl App {
             if let Some(db) = &self.db {
                 let _ = db.set_vote(&guid, &id, v);
             }
+            // 0 retire un vote déjà envoyé (refusé par le serveur après 30 min).
+            self.share_votes(&guid, &[(id, v.unwrap_or(0))]);
             self.mark_dirty(true);
         }
     }
@@ -933,6 +1069,8 @@ impl App {
             if let Some(db) = &self.db {
                 let _ = db.set_vote(&guid, &id, v);
             }
+            // 0 retire un vote déjà envoyé (refusé par le serveur après 30 min).
+            self.share_votes(&guid, &[(id, v.unwrap_or(0))]);
             self.mark_dirty(true);
         }
         if let Some(id) = open_player {
@@ -1043,6 +1181,80 @@ impl App {
                         };
                         ui.label(RichText::new(txt).color(col));
                         w::info(ui, tr.s_pads_info);
+                    });
+                });
+            };
+
+            let share = |s: &mut Self, ui: &mut egui::Ui| {
+                w::card().show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    w::section_title(ui, ph::GLOBE, tr.s_share);
+                    ui.checkbox(&mut s.settings.share, RichText::new(tr.s_share_on).strong());
+                    ui.add(egui::Label::new(RichText::new(tr.s_share_what).small().color(DIM)).wrap());
+                    ui.add_space(6.0);
+                    let (status, online, queued) = {
+                        let n = s.net.lock().unwrap();
+                        (n.status.clone(), n.online, n.queued)
+                    };
+                    let (icon, col, text, tip) = match &status {
+                        _ if !s.settings.share => (ph::GLOBE_X, DIM, tr.st_off.to_string(), String::new()),
+                        Status::Off | Status::Connecting => (ph::HOURGLASS, DIM, tr.st_connecting.to_string(), String::new()),
+                        Status::Online => {
+                            let text = match online {
+                                Some(o) => fmt(tr.st_online_fmt, &[("n", &o.online)]),
+                                None => tr.st_connected.to_string(),
+                            };
+                            (ph::CHECK_CIRCLE, GREEN, text, String::new())
+                        }
+                        Status::Offline(e) => (ph::CLOUD_SLASH, ORANGE, tr.st_offline.to_string(), e.clone()),
+                        Status::Banned => (ph::PROHIBIT, RED, tr.st_banned.to_string(), String::new()),
+                        Status::TooManyInstalls => (ph::WARNING, ORANGE, tr.st_too_many.to_string(), String::new()),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        let r = ui.label(RichText::new(format!("{icon} {text}")).color(col));
+                        if !tip.is_empty() {
+                            r.on_hover_text(tip);
+                        }
+                        if queued > 0 && s.settings.share {
+                            ui.label(RichText::new(format!("· {} {}", ph::CLOUD_ARROW_UP, fmt(tr.s_queued_fmt, &[("n", &queued)]))).color(DIM));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.hyperlink_to(format!("{}  {}", ph::CHART_BAR, tr.s_site), s.settings.server_url.trim());
+                    // Supprimer mes données : seulement si une identité existe sur ce PC.
+                    if net::has_identity() || s.forget_pending {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if s.forget_pending {
+                                ui.add(egui::Spinner::new());
+                                ui.label(RichText::new(tr.s_forget).color(DIM));
+                            } else if s.forget_armed {
+                                let yes = egui::Button::new(RichText::new(format!("{} {}", ph::TRASH, tr.s_forget_confirm)).strong()).fill(Color32::from_rgb(150, 35, 45));
+                                if ui.add(yes).clicked() {
+                                    s.forget_armed = false;
+                                    s.forget_pending = true;
+                                    s.net.lock().unwrap().forget = true;
+                                    net::kick(&s.net_kick);
+                                }
+                                if ui.button(tr.s_cancel).clicked() {
+                                    s.forget_armed = false;
+                                }
+                            } else {
+                                if ui.button(format!("{} {}", ph::TRASH, tr.s_forget)).clicked() {
+                                    s.forget_armed = true;
+                                }
+                                w::info(ui, tr.tip_forget);
+                            }
+                        });
+                    }
+                    egui::CollapsingHeader::new(RichText::new(tr.s_advanced).color(DIM)).id_salt("share_adv").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(tr.s_server);
+                            ui.add(egui::TextEdit::singleline(&mut s.settings.server_url).desired_width(240.0));
+                            if s.settings.server_url != net::DEFAULT_SERVER && ui.small_button(tr.s_default).clicked() {
+                                s.settings.server_url = net::DEFAULT_SERVER.into();
+                            }
+                        });
                     });
                 });
             };
@@ -1187,6 +1399,8 @@ impl App {
                         ui.set_width(col_w);
                         general(self, ui);
                         ui.add_space(12.0);
+                        share(self, ui);
+                        ui.add_space(12.0);
                         vote(self, ui, &mut test);
                     });
                     ui.add_space(14.0);
@@ -1204,6 +1418,8 @@ impl App {
             } else {
                 general(self, ui);
                 ui.add_space(12.0);
+                share(self, ui);
+                ui.add_space(12.0);
                 api(self, ui);
                 ui.add_space(12.0);
                 vote(self, ui, &mut test);
@@ -1220,6 +1436,7 @@ impl App {
             self.test_vote(ctx);
         }
         if self.settings != before {
+            self.on_share_changed(before.share);
             if self.settings.host != before.host || self.settings.port != before.port {
                 if let Ok(mut t) = self.api_target.lock() {
                     *t = (self.settings.host.clone(), self.settings.port);
@@ -1295,7 +1512,8 @@ impl App {
                             1 => self.wz_rocket_league(ui),
                             2 => self.wz_screens(ui),
                             3 => self.wz_pad(ui, &mut test),
-                            4 => self.wz_background(ui, &mut autostart),
+                            4 => self.wz_share(ui),
+                            5 => self.wz_background(ui, &mut autostart),
                             _ => self.wz_done(ui, autostart),
                         }
                     });
@@ -1330,6 +1548,7 @@ impl App {
             wz.autostart = autostart;
         }
         if self.settings != before {
+            self.on_share_changed(before.share);
             self.pad_modifier.store(self.settings.modifier.to_u8(), Ordering::Relaxed);
             self.settings.save();
         }
@@ -1444,10 +1663,9 @@ impl App {
         }
     }
 
-    fn wz_screens(&mut self, ui: &mut egui::Ui) {
-        let tr = self.tr();
-        Self::wz_header(ui, ph::MONITOR, tr.w_screen_title, BLUE);
-        let choice = |ui: &mut egui::Ui, on: bool, icons: &str, title: &str, sub: &str, rec: bool| -> bool {
+    /// Grande case à choisir (introduction).
+    fn wz_choice(ui: &mut egui::Ui, tr: &T, on: bool, icons: &str, title: &str, sub: &str, rec: bool) -> bool {
+        {
             let frame = egui::Frame::new()
                 .fill(if on { CARD_HI } else { CARD })
                 .stroke(if on { egui::Stroke::new(2.0_f32, RED) } else { egui::Stroke::new(1.0_f32, Color32::from_rgb(60, 62, 78)) })
@@ -1472,7 +1690,13 @@ impl App {
                 .response
                 .interact(egui::Sense::click());
             r.clicked()
-        };
+        }
+    }
+
+    fn wz_screens(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        Self::wz_header(ui, ph::MONITOR, tr.w_screen_title, BLUE);
+        let choice = |ui: &mut egui::Ui, on: bool, icons: &str, title: &str, sub: &str, rec: bool| Self::wz_choice(ui, tr, on, icons, title, sub, rec);
         let inapp = self.settings.vote_display == VoteDisplay::InApp;
         let two = format!("{}{}", ph::MONITOR, ph::MONITOR);
         if choice(ui, inapp, &two, tr.w_two, tr.w_two_sub, true) {
@@ -1543,6 +1767,21 @@ impl App {
         }
     }
 
+    fn wz_share(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        Self::wz_header(ui, ph::GLOBE, tr.w_share_title, BLUE);
+        ui.add(egui::Label::new(RichText::new(tr.w_share_sub).size(16.0).color(DIM)).wrap());
+        ui.add_space(12.0);
+        let on = self.settings.share;
+        if Self::wz_choice(ui, tr, on, ph::GLOBE, tr.w_share_yes, tr.s_share_what, false) {
+            self.settings.share = true;
+        }
+        ui.add_space(8.0);
+        if Self::wz_choice(ui, tr, !on, ph::LOCK_SIMPLE, tr.w_share_no, tr.w_share_no_sub, false) {
+            self.settings.share = false;
+        }
+    }
+
     fn wz_background(&mut self, ui: &mut egui::Ui, autostart: &mut bool) {
         let tr = self.tr();
         Self::wz_header(ui, ph::TRAY, tr.s_background, ORANGE);
@@ -1579,6 +1818,7 @@ impl App {
             (ph::PICTURE_IN_PICTURE, tr.w_one.to_string())
         });
         lines.push((ph::GAME_CONTROLLER, format!("{} {}", tr.w_pad_hold, s.modifier.label())));
+        lines.push(if s.share { (ph::GLOBE, tr.w_done_share.to_string()) } else { (ph::LOCK_SIMPLE, tr.w_done_local.to_string()) });
         if autostart {
             let mut l = tr.s_autostart.to_string();
             if s.autostart_hidden {
@@ -1909,7 +2149,7 @@ fn scoreboard_hud(ui: &mut egui::Ui, m: &LiveView, tr: &T, s0: i64, s1: i64) {
 }
 
 /// Une équipe : en-tête (buts + nom + colonnes) puis une barre par joueur.
-fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &T) {
+fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &T, rv: &RepView) {
     let base = team_base_color(m, team);
     let name_col = mix_white(base, 0.35);
     let width = ui.available_width();
@@ -1921,24 +2161,26 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
         (tr.col_saves, |p| p.saves),
         (tr.col_shots, |p| p.shots),
     ];
-    let shown: Vec<usize> = if width >= 940.0 {
+    let shown: Vec<usize> = if width >= 1060.0 {
         vec![0, 1, 2, 3, 4]
-    } else if width >= 760.0 {
+    } else if width >= 880.0 {
         vec![0, 1, 3]
-    } else if width >= 600.0 {
+    } else if width >= 720.0 {
         vec![0]
     } else {
         vec![]
     };
-    let col_w = if width >= 1100.0 { 80.0 } else { 64.0 };
-    let rep_w = if width >= 600.0 { 112.0 } else { 92.0 };
+    let col_w = if width >= 1220.0 { 80.0 } else { 64.0 };
+    let rep_w = if width >= 700.0 { 112.0 } else { 86.0 };
     let pad = 12.0;
-    // De droite à gauche : stats du jeu, puis le bloc réputation (CROISÉ | TOXIQUE).
+    // De droite à gauche : stats du jeu, puis le bloc réputation
+    // (CROISÉ | TES VOTES | RÉPUTATION commune).
     let stats_x0 = |r: egui::Rect| r.right() - pad - col_w * shown.len() as f32;
     let col_center = |r: egui::Rect, j: usize| stats_x0(r) + col_w * (j as f32 + 0.5);
-    let rep_x0 = |r: egui::Rect| stats_x0(r) - 10.0 - rep_w * 2.0;
+    let rep_x0 = |r: egui::Rect| stats_x0(r) - 10.0 - rep_w * 3.0;
     let met_c = |r: egui::Rect| rep_x0(r) + rep_w * 0.5;
     let tox_c = |r: egui::Rect| rep_x0(r) + rep_w * 1.5;
+    let com_c = |r: egui::Rect| rep_x0(r) + rep_w * 2.5;
     let dim_head = Color32::from_rgb(170, 175, 192);
 
     // En-tête.
@@ -1954,7 +2196,8 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
     let hy = head.bottom() - 6.0;
     let strong_head = egui::FontId::proportional(15.0);
     p.text(egui::pos2(met_c(head), hy), egui::Align2::CENTER_BOTTOM, format!("{} {}", ph::USERS, tr.col_met), strong_head.clone(), Color32::WHITE);
-    p.text(egui::pos2(tox_c(head), hy), egui::Align2::CENTER_BOTTOM, tr.col_rep, strong_head, Color32::WHITE);
+    p.text(egui::pos2(tox_c(head), hy), egui::Align2::CENTER_BOTTOM, tr.col_mine, strong_head.clone(), Color32::WHITE);
+    p.text(egui::pos2(com_c(head), hy), egui::Align2::CENTER_BOTTOM, format!("{} {}", ph::GLOBE, tr.col_rep), strong_head, Color32::WHITE);
     for (j, &c) in shown.iter().enumerate() {
         p.text(egui::pos2(col_center(head, j), hy), egui::Align2::CENTER_BOTTOM, all[c].0, egui::FontId::proportional(12.0), dim_head);
     }
@@ -1969,6 +2212,7 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
         let (row, _) = ui.allocate_exact_size(egui::vec2(width, 54.0), egui::Sense::hover());
         let stats = lp.stats.as_ref().filter(|s| s.matches > 0 && !lp.is_me);
         let (neg, pos) = stats.map(|s| (s.neg, s.pos)).unwrap_or((0, 0));
+        let shared = rv.rep.get(&pl.primary_id).filter(|_| rv.share).map(|r| r.label.as_str());
         let p = ui.painter();
         let quad = |r: egui::Rect, skew: f32| {
             vec![
@@ -1980,14 +2224,17 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
         };
         skew_bar(p, row, scale_color(base, 0.9), scale_color(base, 0.32), 10.0);
         // Bloc réputation : bande sombre qui le détache du reste.
-        let rep = egui::Rect::from_min_max(egui::pos2(rep_x0(row), row.top()), egui::pos2(rep_x0(row) + rep_w * 2.0, row.bottom()));
+        let rep = egui::Rect::from_min_max(egui::pos2(rep_x0(row), row.top()), egui::pos2(rep_x0(row) + rep_w * 3.0, row.bottom()));
         p.add(egui::Shape::convex_polygon(quad(rep, 8.0), Color32::from_black_alpha(110), egui::Stroke::NONE));
-        if neg > pos {
+        // Liseré : tes votes d'abord, sinon la réputation commune.
+        let bad = neg > pos || (neg == pos && !lp.is_me && shared == Some("toxic"));
+        let good = pos > neg || (neg == pos && !lp.is_me && shared == Some("fairplay"));
+        if bad {
             // Mauvaise réputation : liseré rouge bien visible.
             let stripe = egui::Rect::from_min_size(row.min, egui::vec2(16.0, row.height()));
             p.add(egui::Shape::convex_polygon(quad(stripe, 10.0), Color32::from_rgb(225, 40, 50), egui::Stroke::NONE));
             p.add(egui::Shape::closed_line(quad(row, 10.0), egui::Stroke::new(2.0_f32, Color32::from_rgb(235, 60, 65))));
-        } else if pos > neg {
+        } else if good {
             // Bonne réputation : liseré vert, plus discret.
             let stripe = egui::Rect::from_min_size(row.min, egui::vec2(16.0, row.height()));
             p.add(egui::Shape::convex_polygon(quad(stripe, 10.0), Color32::from_rgb(45, 170, 90), egui::Stroke::NONE));
@@ -2041,8 +2288,15 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
             } else {
                 fmt(tr.tip_met_fmt, &[("n", &s.matches), ("a", &s.against), ("w", &s.with)])
             };
-            ui.interact(rep, ui.id().with(("rep", &pl.primary_id)), egui::Sense::hover()).on_hover_text(tip);
+            let local = egui::Rect::from_min_max(rep.min, egui::pos2(rep.left() + rep_w * 2.0, rep.bottom()));
+            ui.interact(local, ui.id().with(("rep", &pl.primary_id)), egui::Sense::hover()).on_hover_text(tip);
         }
+        // RÉPUTATION commune (serveur).
+        let com = egui::Rect::from_center_size(egui::pos2(com_c(row), cy), egui::vec2(rep_w - 14.0, 30.0));
+        let tip = shared_rep_cell(ui.painter(), com, rv, shared, tr);
+        let voters = rv.rep.get(&pl.primary_id).map(|r| r.voters).unwrap_or(0);
+        let tip = tip.replace("{n}", &voters.to_string());
+        ui.interact(com, ui.id().with(("com", &pl.primary_id)), egui::Sense::hover()).on_hover_text(tip);
 
         // Stats du jeu, plus discrètes.
         for (j, &c) in shown.iter().enumerate() {
@@ -2073,6 +2327,49 @@ fn team_board(ui: &mut egui::Ui, m: &LiveView, team: i64, team_score: i64, tr: &
         // Le bloc du pseudo peut être moins haut que la ligne : on repart bien sous la ligne.
         ui.advance_cursor_after_rect(row);
         ui.add_space(4.0);
+    }
+}
+
+/// Case « réputation commune » d'un joueur. Renvoie l'infobulle.
+fn shared_rep_cell(p: &egui::Painter, rect: egui::Rect, rv: &RepView, label: Option<&str>, tr: &T) -> String {
+    let dim = Color32::from_white_alpha(120);
+    let center = |text: &str, size: f32, col: Color32| {
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), col);
+    };
+    if !rv.share {
+        center(ph::LOCK_SIMPLE, 18.0, dim);
+        return tr.tip_rep_locked.to_string();
+    }
+    let pill = |icon: &str, text: &str, fill: Color32| {
+        p.rect_filled(rect, CornerRadius::same(15), fill);
+        // Trop étroit pour le texte : l'icône seule (le texte est dans l'infobulle).
+        let s = if rect.width() >= 96.0 { format!("{icon} {text}") } else { icon.to_string() };
+        let size = if rect.width() >= 96.0 { 13.5 } else { 19.0 };
+        center(&s, size, Color32::WHITE);
+        fmt(tr.tip_shared_fmt, &[("l", &text)])
+    };
+    match label {
+        Some("toxic") => pill(ph::SKULL, tr.rep_toxic, Color32::from_rgb(215, 35, 45)),
+        Some("warning") => pill(ph::WARNING, tr.rep_warning, Color32::from_rgb(214, 120, 24)),
+        Some("fairplay") => pill(ph::SEAL_CHECK, tr.rep_fair, Color32::from_rgb(35, 150, 80)),
+        Some("neutral") => pill(ph::MINUS, tr.rep_neutral, Color32::from_rgb(80, 84, 100)),
+        Some("none") => {
+            center(tr.rep_few, 11.5, Color32::from_rgb(190, 194, 210));
+            tr.tip_rep_few.to_string()
+        }
+        Some("hidden") => {
+            center(&format!("{} {}", ph::EYE_SLASH, tr.rep_hidden), 12.5, dim);
+            tr.tip_rep_hidden.to_string()
+        }
+        // Pas encore de réponse (ou match pas encore connu du serveur).
+        _ if rv.offline => {
+            center(ph::CLOUD_SLASH, 18.0, dim);
+            tr.tip_rep_offline.to_string()
+        }
+        _ => {
+            center("…", 18.0, dim);
+            tr.tip_rep_wait.to_string()
+        }
     }
 }
 

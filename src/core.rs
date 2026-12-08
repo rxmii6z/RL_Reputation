@@ -3,11 +3,12 @@
 //! enregistrer même quand la fenêtre est cachée dans la barre des tâches.
 
 use crate::db::{Db, NewMatch, NewMatchPlayer, PlayerStats, Relation};
+use crate::net;
 use crate::rl_paths;
 use crate::stats_api::{ApiMsg, ApiPlayer, ApiTeam, UpdateState};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -70,6 +71,8 @@ pub struct Shared {
     pub record_offline: bool,
     pub vote_popup: bool,
     pub overlay: bool,
+    /// Réputation partagée activée : on envoie les matchs au serveur.
+    pub share: bool,
 }
 
 pub type SharedRef = Arc<Mutex<Shared>>;
@@ -90,6 +93,8 @@ struct LiveMatch {
     time_seconds: Option<i64>,
     overtime: bool,
     winner: Option<i64>,
+    /// Nombre de joueurs du dernier « match commencé » mis en attente d'envoi.
+    start_sent: usize,
 }
 
 impl LiveMatch {
@@ -106,6 +111,7 @@ impl LiveMatch {
             time_seconds: None,
             overtime: false,
             winner: None,
+            start_sent: 0,
         }
     }
 }
@@ -117,6 +123,8 @@ struct Core {
     stats: HashMap<String, PlayerStats>,
     my_id: Option<String>,
     record_offline: bool,
+    share: bool,
+    net_kick: Sender<()>,
 }
 
 fn same_player(a: &str, b: &str) -> bool {
@@ -227,6 +235,27 @@ impl Core {
         if new_ids {
             self.refresh_stats();
         }
+        self.send_start();
+    }
+
+    /// « Match commencé » : le serveur note l'heure de début et les joueurs, ce
+    /// qui donne accès à leur réputation commune. Renvoyé si d'autres arrivent.
+    fn send_start(&mut self) {
+        if !self.share {
+            return;
+        }
+        let (Some(m), Some(db)) = (&mut self.live, &self.db) else { return };
+        let Some(guid) = m.guid.clone().filter(|g| net::valid_guid(g)) else { return };
+        if m.finalized || m.history_replay || !m.saw_live_play || m.players.len() == m.start_sent {
+            return;
+        }
+        m.start_sent = m.players.len();
+        let ids: Vec<&String> = m.players.keys().filter(|id| net::valid_id(id)).take(8).collect();
+        if ids.is_empty() {
+            return;
+        }
+        net::enqueue(db, net::KIND_START, &guid, &serde_json::json!({ "guid": guid, "players": ids }), true);
+        net::kick(&self.net_kick);
     }
 
     /// Équipe du joueur local : par son ID, sinon par les champs « privés »
@@ -260,6 +289,8 @@ impl Core {
         };
         let arena = m.arena.clone();
         let players = m.players.clone();
+        let overtime = m.overtime;
+        let real_guid = m.guid.as_deref().is_some_and(net::valid_guid);
         let my_team = self.my_team(&players);
 
         let mut np = vec![];
@@ -295,6 +326,26 @@ impl Core {
             Err(e) => {
                 self.shared.lock().unwrap().error = Some(e.to_string());
                 return;
+            }
+        }
+        // Rapport de fin de match, même sans vote (y compris si tu as quitté avant la fin).
+        if self.share && real_guid {
+            let list: Vec<serde_json::Value> = players
+                .values()
+                .filter(|p| net::valid_id(&p.primary_id) && (0..=1).contains(&p.team))
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.primary_id, "team": p.team, "score": p.score.max(0), "goals": p.goals.max(0),
+                        "assists": p.assists.max(0), "saves": p.saves.max(0), "shots": p.shots.max(0),
+                    })
+                })
+                .collect();
+            if (2..=8).contains(&list.len()) {
+                let body = serde_json::json!({
+                    "guid": guid, "overtime": overtime, "my_team": my_team, "winner_team": winner, "players": list,
+                });
+                net::enqueue(db, net::KIND_REPORT, &guid, &body, false);
+                net::kick(&self.net_kick);
             }
         }
         let mut entries: Vec<VoteEntryData> = nm
@@ -353,7 +404,7 @@ impl Core {
     }
 }
 
-pub fn spawn(db_path: PathBuf, rx: Receiver<ApiMsg>, shared: SharedRef, repaint: Arc<dyn Fn() + Send + Sync>) {
+pub fn spawn(db_path: PathBuf, rx: Receiver<ApiMsg>, shared: SharedRef, net_kick: Sender<()>, repaint: Arc<dyn Fn() + Send + Sync>) {
     thread::Builder::new()
         .name("recorder".into())
         .spawn(move || {
@@ -364,7 +415,16 @@ pub fn spawn(db_path: PathBuf, rx: Receiver<ApiMsg>, shared: SharedRef, repaint:
                     None
                 }
             };
-            let mut core = Core { db, shared: shared.clone(), live: None, stats: HashMap::new(), my_id: None, record_offline: false };
+            let mut core = Core {
+                db,
+                shared: shared.clone(),
+                live: None,
+                stats: HashMap::new(),
+                my_id: None,
+                record_offline: false,
+                share: false,
+                net_kick,
+            };
             loop {
                 let first = match rx.recv_timeout(Duration::from_millis(300)) {
                     Ok(m) => Some(m),
@@ -376,6 +436,7 @@ pub fn spawn(db_path: PathBuf, rx: Receiver<ApiMsg>, shared: SharedRef, repaint:
                     let mut s = shared.lock().unwrap();
                     core.my_id = s.my_id.clone();
                     core.record_offline = s.record_offline;
+                    core.share = s.share;
                     std::mem::take(&mut s.refresh_stats)
                 };
                 if refresh {
