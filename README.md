@@ -70,6 +70,19 @@ Sharing is **off by default**. Turn it on during setup or in **Settings → Shar
 
 <img src="docs/en/share.png" width="460" alt="Shared reputation settings">
 
+#### How the shared reputation is calculated
+
+The goal: one salty player can't label anyone, and rage votes weigh less than real reports.
+
+- **One voice per player.** If you met someone 10 times, your votes about them are averaged into one opinion.
+- **No badge without enough people.** A badge only shows once **at least 3 different players** have rated someone and their combined weight is high enough. Before that: *few votes*.
+- **Trust is earned.** A new install weighs 0.1. Each match confirmed by other players adds 0.05, up to 1. During the first week it can't go above 0.3.
+- **Rage after a loss counts less.** A 👎 given right after losing weighs ×0.7, whether it targets an opponent or a teammate who made a mistake. A 👎 from a teammate on the **winning** team weighs ×1.2: they have no reason to be salty.
+- **You must really have played.** The server measures the match length: under 2 minutes the vote is ignored, under 4 minutes it counts half. A match that no other player confirmed counts half.
+- **Strange behavior lowers your weight** (over the last 90 days): 👎 to more than 30% of the players you meet → ×0.5, more than 50% → ×0.2; most of your 👎 on the same person → ×0.5.
+- **Votes fade.** A vote loses half its weight every 6 months and is deleted after 1 year.
+- **Confidence, not just a percentage.** The score is the share of 👎 the server is 95% sure of ([Wilson lower bound](https://en.wikipedia.org/wiki/Binomial_proportion_confidence_interval#Wilson_score_interval)). Few votes means low certainty, so a low score. ☠️ toxic from 50%, ⚠️ caution from 30%, ✅ fair play from 60% of 👍.
+
 ### Where does the vote appear?
 
 | Mode | For whom |
@@ -196,6 +209,19 @@ Le partage est **désactivé par défaut**. Active-le pendant l'introduction ou 
 - Le **[site](https://rl-reputation.remihost.fr)** ne montre que des stats globales (toxiques par match, par heure, par mode…), jamais un joueur précis.
 
 <img src="docs/fr/share.png" width="460" alt="Réglages de la réputation partagée">
+
+#### Comment la réputation partagée est calculée
+
+Le but : un rageux seul ne peut coller d'étiquette à personne, et les votes de rage pèsent moins que les vrais signalements.
+
+- **Une seule voix par joueur.** Si tu as croisé quelqu'un 10 fois, tes votes sur lui sont moyennés en un seul avis.
+- **Pas d'étiquette sans assez de monde.** Une étiquette n'apparaît que si **au moins 3 joueurs différents** ont noté quelqu'un et que leur poids cumulé est suffisant. Avant ça : *peu d'avis*.
+- **La confiance se gagne.** Une nouvelle installation pèse 0,1. Chaque match confirmé par d'autres joueurs ajoute 0,05, jusqu'à 1. La première semaine, impossible de dépasser 0,3.
+- **La rage après une défaite compte moins.** Un 👎 donné juste après une défaite pèse ×0,7, qu'il vise un adversaire ou un coéquipier qui a raté. Un 👎 d'un coéquipier dans l'équipe **gagnante** pèse ×1,2 : il n'a pas de raison d'être aigri.
+- **Il faut avoir vraiment joué.** Le serveur mesure la durée du match : moins de 2 minutes, le vote est ignoré ; moins de 4 minutes, il compte à moitié. Un match qu'aucun autre joueur n'a confirmé compte à moitié.
+- **Un comportement bizarre baisse ton poids** (sur les 90 derniers jours) : 👎 à plus de 30 % des joueurs croisés → ×0,5, plus de 50 % → ×0,2 ; la plupart de tes 👎 sur la même personne → ×0,5.
+- **Les votes vieillissent.** Un vote perd la moitié de son poids tous les 6 mois et il est supprimé au bout d'un an.
+- **Une certitude, pas juste un pourcentage.** Le score, c'est la part de 👎 dont le serveur est sûr à 95 % ([borne basse de Wilson](https://en.wikipedia.org/wiki/Binomial_proportion_confidence_interval#Wilson_score_interval)). Peu de votes = peu de certitude = score bas. ☠️ toxique à partir de 50 %, ⚠️ attention à partir de 30 %, ✅ fair-play à partir de 60 % de 👍.
 
 ### Où s'affiche le vote ?
 
